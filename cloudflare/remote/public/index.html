@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Jarvis</title>
+<link rel="stylesheet" href="/phone.css">
+<main>
+  <header><h1>Jarvis</h1><p id="status" role="status">Проверяю подключение…</p></header>
+  <section id="conversation" aria-label="Переписка"></section>
+  <form id="composer" hidden>
+    <label for="message">Сообщение</label>
+    <textarea id="message" rows="2" maxlength="3000" required placeholder="Напишите Jarvis…"></textarea>
+    <div class="actions">
+      <button type="submit" id="send" disabled>Отправить</button>
+      <button type="button" id="stop" hidden>Остановить</button>
+    </div>
+  </form>
+</main>
+<script type="module" src="/phone.js"></script>
+</html>

@@ -1,0 +1,11 @@
+{
+  "name": "jarvis-remote-worker",
+  "private": true,
+  "cloudflare": {
+    "bindings": {
+      "JARVIS_HOST_KEY": {
+        "description": "Create this key in Jarvis settings under Phone access, then paste it here."
+      }
+    }
+  }
+}
