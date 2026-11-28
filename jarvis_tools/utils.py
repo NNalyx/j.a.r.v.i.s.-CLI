@@ -1,5 +1,6 @@
 """Internal helpers for UIA, OCR, search, and text processing."""
 import jarvis_core.state as _state
+import base64  # декодирование редирект-ссылок поисковой выдачи Bing.
 import hashlib
 import html
 import json
@@ -694,31 +695,9 @@ def _search_with_google_playwright(query: str) -> ToolResult:
         finally:
             browser.close()
 
-def _search_with_duckduckgo_html(query: str) -> ToolResult:
-    session = requests.Session()
-    # DuckDuckGo требует живую сессию (homepage) перед выдачей результатов
-    session.get(
-        "https://duckduckgo.com/",
-        headers={
-            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            "Accept-Language": "en-US,en;q=0.9,ru;q=0.8",
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        },
-        timeout=(3, 5),
-    )
-    response = session.post(
-        "https://html.duckduckgo.com/html/",
-        data={"q": query, "b": "Search"},
-        headers={
-            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            "Accept-Language": "en-US,en;q=0.9,ru;q=0.8",
-            "Referer": "https://duckduckgo.com/",
-        },
-        timeout=(3, 5),
-    )
-    response.raise_for_status()
-    page_html = response.text
+_DDG_USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
+def _ddg_html_results(page_html: str) -> List[Dict[str, str]]:
     body_pattern = re.compile(
         r'result__body"\s*>\s*<!--.*?-->(.*?)<div class="clear"></div>',
         re.IGNORECASE | re.DOTALL,
@@ -732,7 +711,7 @@ def _search_with_duckduckgo_html(query: str) -> ToolResult:
         re.IGNORECASE | re.DOTALL,
     )
 
-    search_results = []
+    search_results: List[Dict[str, str]] = []
     for body_match in body_pattern.finditer(page_html):
         body = body_match.group(1)
         link_match = link_pattern.search(body)
@@ -747,13 +726,62 @@ def _search_with_duckduckgo_html(query: str) -> ToolResult:
             continue
         search_results.append({"title": title, "link": link, "snippet": snippet})
 
-    if search_results:
-        return _format_search_results(search_results, "DuckDuckGo")
+    return search_results
 
-    page_text = _normalize_search_text(page_html).lower()
-    if "no results" in page_text:
-        return ToolResult(False, None, f"No search results found for query: {query.strip()[:200]}")
-    return ToolResult(False, None, "DuckDuckGo HTML search returned no parsable results.")
+
+def _ddg_is_bot_challenge(page_html: str) -> bool:
+    lowered = (page_html or "").lower()
+    return any(marker in lowered for marker in ("anomaly-modal", "checking your browser", "verify you are human"))
+
+
+def _search_with_duckduckgo_html(query: str) -> ToolResult:
+    last_note = ""
+
+    # Попытка 1: GET (POST со старыми токенами возвращает пустую страницу-«рамку»).
+    try:
+        response = requests.get(
+            "https://html.duckduckgo.com/html/",
+            params={"q": query},
+            headers={
+                "User-Agent": _DDG_USER_AGENT,
+                "Accept-Language": "en-US,en;q=0.9,ru;q=0.8",
+                "Referer": "https://duckduckgo.com/",
+            },
+            timeout=(5, 12),
+        )
+        if response.status_code == 202:
+            last_note = "requests получил HTTP 202 (анти-бот challenge)."
+        else:
+            search_results = _ddg_html_results(response.text)
+            if search_results:
+                return _format_search_results(search_results, "DuckDuckGo")
+
+    except requests.RequestException as exc:
+        last_note = f"requests: {str(exc)[:150]}."
+
+    # Попытка 2: curl — DDG отбивает Python по TLS-fingerprint, но пропускает curl с того же IP.
+    url = f"https://html.duckduckgo.com/html/?q={quote_plus(query)}"
+    try:
+        proc = subprocess.run(
+            ["curl", "-sL", "--max-time", "15", "-A", _DDG_USER_AGENT,
+             "-H", "Accept-Language: en-US,en;q=0.9,ru;q=0.8", url],
+            capture_output=True, text=True, timeout=20,
+        )
+    except subprocess.TimeoutExpired:
+        return ToolResult(False, None, f"DuckDuckGo timed out even via curl. {last_note}")
+
+    page_html = proc.stdout or ""
+    search_results = _ddg_html_results(page_html)
+    if search_results:
+        return _format_search_results(search_results, "DuckDuckGo (curl)")
+
+    if _ddg_is_bot_challenge(page_html):
+        return ToolResult(False, None, f"DuckDuckGo blocked by anti-bot check (IP/VPN flagged). {last_note}")
+    if not page_html.strip():
+        return ToolResult(False, None, "DuckDuckGo returned an empty response. Curl fallback failed.")
+
+    # curl тоже получил пустую выдачу: считаем это блокировкой, а не «нет результатов».
+    return ToolResult(False, None, f"DuckDuckGo HTML search returned no parsable results (IP/VPN flagged). {last_note}".strip())
 
 def _search_with_bing(query: str) -> ToolResult:
     response = requests.get(
@@ -797,6 +825,267 @@ def _search_with_bing(query: str) -> ToolResult:
     if "there are no results" in page_text or "no results found" in page_text:
         return ToolResult(False, None, f"No search results found for query: {query.strip()[:200]}")
     return ToolResult(False, None, "Bing RSS search returned no parsable results.")
+
+
+def _decode_bing_redirect(raw_url: str) -> str:
+    """Разворачивает редирект `bing.com/ck/a?...&u=a1BASE64` в исходный адрес страницы."""
+    url = html.unescape(str(raw_url or "").strip())
+    if not url.startswith("http"):
+        return ""
+    parsed = urlparse(url)
+    if "bing.com" not in parsed.netloc.lower():
+        return url
+
+    for values in parse_qs(parsed.query).values():
+        token = str(values[0] if values else "")
+        if not (token.startswith("a1") or token.startswith("h2")):  # a1/u1 — адрес, h2/h3 — заголовок в base64.
+            continue
+        payload = token[2:] + "=" * ((4 - len(token) % 4) % 4)
+        try:
+            decoded = base64.urlsafe_b64decode(payload.encode("ascii", "ignore")).decode("utf-8", "ignore")
+        except Exception:
+            continue
+        if decoded.startswith(("http://", "https://")):
+            return decoded.strip()
+
+    # Если Bing отдал обычный uddg/q параметр или прямую ссылку — передаём штатному экстрактору.
+    return _extract_real_search_url(url)
+
+
+def _search_with_bing_web(query: str, count: int = 15) -> ToolResult:
+    """Organic-выдача Bing (HTML). Работает там, где Google отдаёт /sorry по репутации IP."""
+    is_cyrillic = any("\u0400" <= char <= "\u04ff" for char in query)
+    response = requests.get(
+        "https://www.bing.com/search",
+        params={
+            "q": query,
+            "count": str(min(max(count, 5), 20)),
+            # Язык/регион выдачи: иначе Bing отдаёт немецкую или индийскую выдачу на RU-запросы.
+            "setlang": "ru" if is_cyrillic else "en",
+            "cc": "RU" if is_cyrillic else "US",
+        },
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            ),
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": ("ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7" if is_cyrillic else "en-US,en;q=0.9"),
+        },
+        timeout=(3, 6),
+    )
+    response.raise_for_status()
+    page_html = response.text
+
+    body_pattern = re.compile(r'<li class="b_algo"[^>]*>(.*?)</(?:li|ul)', re.IGNORECASE | re.DOTALL)
+    anchor_pattern = re.compile(r"<h2[^>]*><a[^>]*href=\"([^\"]+)\"(.*?)</a>", re.IGNORECASE | re.DOTALL)
+
+    search_results: List[Dict[str, str]] = []
+    seen_urls = set()
+    for body_match in body_pattern.finditer(page_html):
+        block = body_match.group(1)
+        anchor_match = anchor_pattern.search(block)
+        if not anchor_match:
+            continue
+
+
+        link = _decode_bing_redirect(anchor_match.group(1))  # ссылки Bing идут через редирект ck/a?...&u=a1BASE64.
+        # Bing вешает на ссылку свои атрибуты (`h="ID=SERP,..."`) — берём только текст после '>' от открывающего тега.
+        title = _normalize_search_text(anchor_match.group(2).split(">", 1)[-1])
+        snippet_match = (
+            re.search(r'<p class="b_lineclamp[^"]*">(.*?)</p>', block, re.IGNORECASE | re.DOTALL)
+            or re.search(r'b_caption"><p[^>]*>(.*?)</p>', block, re.IGNORECASE | re.DOTALL)
+        )
+        snippet = _normalize_search_text(snippet_match.group(1)) if snippet_match else ""
+
+        key = link.split("#", 1)[0].rstrip("/")
+        if not (link.startswith("http") and title) or len(title) < 4 or any(bad in key for bad in ("bing.com/", "microsoft.com/search")):
+            continue
+        if key in seen_urls:
+            continue
+
+        seen_urls.add(key)
+        search_results.append({"title": title, "link": link, "snippet": snippet[:280]})
+
+    if search_results:
+        return _format_search_results(search_results, "Bing Web")
+
+    page_text = _normalize_search_text(page_html).lower()
+    if any(marker in page_text for marker in ("there are no results", "no results found")):
+        return ToolResult(False, None, f"No search results found for query: {query.strip()[:200]}")
+    return ToolResult(False, None, "Bing Web returned a blocked or unparsable page.")
+
+
+
+_GOOGLE_GEMINI_MODEL = "gemini-2.5-flash"  # Дефолт-фолбэк; актуальная версия выбирается динамически (см. _google_resolve_model).
+_GOOGLE_MODEL_CACHE: Dict[str, Any] = {"model": None, "expires_at": 0.0}
+
+
+def _google_list_models(api_key: str) -> List[str]:
+    """Модели Gemini с generateContent, отсортированные по предпочтению Jarvis.
+
+    Приоритет — лёгкие/дёшевые модели (lite > flash), тяжёлые флагманы (pro/argon/think)
+    в самый хвост: для сводки результатов поиска им хватает самой простой версии.
+    Внутри одного тира — свежая версия выше.
+    """
+    try:
+        response = requests.get(
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            params={"key": api_key}, timeout=(5, 20),
+        )
+        if not response.ok:
+            return []
+        models_block = (response.json() or {}).get("models") or []
+    except (requests.RequestException, ValueError):
+        return []
+
+    def tier(name: str) -> int:  # Больше — лучше для наших задач (лёгкость/дешевизна).
+        if "flash-lite" in name or "-lite-" in name:
+            return 3
+        if "flash" in name:
+            return 2
+        if any(heavy in name for heavy in ("pro", "argon", "think", "deep")):
+            return 0
+        return 1
+
+    def score(name: str) -> Tuple[int, List[int]]:
+        nums = [int(part) for part in re.findall(r"\d+", name)] or [0]
+        return (tier(name), (nums + [-1, -1, -1])[:4])
+
+    names: List[str] = []
+    for model in models_block:  # Google отдаёт много модификаций (embedding/image/tts/live) — берём чат-модели.
+        resource = str((model or {}).get("name") or "")
+        methods = list((model or {}).get("supportedGenerationMethods") or [])
+        if not resource.startswith("models/gemini-") or "generateContent" not in methods:
+            continue
+        name = resource[len("models/"):]
+        # Mодификации TTS/image/embedding тоже объявляют generateContent — для сводки они не годятся.
+        if any(bad in name for bad in ("-tts", "-image", "-embed", "-audio", "-live")):
+            continue
+        names.append(name)
+    return sorted(names, key=score, reverse=True)
+
+
+def _google_resolve_model(api_key: str, force_refresh: bool = False) -> str:
+    """Актуальное имя модели для generateContent (кэш на час; при отказе — пересматриваем)."""
+    now = time.time()
+    cached = _GOOGLE_MODEL_CACHE.get("model")
+    if not force_refresh and cached and now < float(_GOOGLE_MODEL_CACHE.get("expires_at") or 0.0):
+        return str(cached)
+    available = [name for name in _google_list_models(api_key) if "preview" not in name]
+    model = (available[0] if available else None) or _GOOGLE_GEMINI_MODEL
+    _GOOGLE_MODEL_CACHE.update({"model": model, "expires_at": now + 3600.0})
+    return model
+
+
+def _search_with_gemini_grounding(query: str) -> ToolResult:
+    """Google Search через Gemini API (grounding).
+
+    Возвращает органическую выдачу Google: заголовки/ссылки из groundMetadata + краткое сводное
+    резюме от модели. Модель выбирается динамически и переключается автоматически, если Google
+    отвергнет версию (deprecation) — повторная попытка с актуальной моделью из /v1beta/models.
+    При ошибке ключа/квоты отдаёт текст ошибки API — вызывающий код уходит к прежней цепочке
+    провайдеров (Chrome/Bing/DDG/RSS).
+    """
+    from .web_search_settings import get_google_api_key
+
+    api_key = get_google_api_key()
+    if not api_key:
+        return ToolResult(False, None, "Google API key is empty.")
+
+    def post_with_grounding(model_name: str):  # Запрос с обоими синтаксисами grounding; возвращает (response|None, network_error).
+        endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+        payload = {
+            "contents": [{
+                "role": "user",
+                "parts": [{"text": (
+                    "Дай короткий factual-ответ по результатам Google-поиска без воды, 3–6 предложений.\n\nЗапрос: " + query
+                )}],
+            }],
+            # Синтаксис grounding для v1beta; ниже — резервный старый алиас googleSearch на случай отказа.
+            "tools": [{"google_search": {}}],
+            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 700},
+        }
+        try:
+            response = requests.post(endpoint, params={"key": api_key}, json=payload, timeout=(5, 30))
+            if not response.ok and "tool" in (response.text or "").lower():  # Новый синтаксис не принят — пробуем старый алиас.
+                payload["tools"] = [{"googleSearch": {}}]
+                response = requests.post(endpoint, params={"key": api_key}, json=payload, timeout=(5, 30))
+            return response, None
+        except requests.RequestException as error:  # Таймауты/SSL сети — понятный текст вместо стека.
+            return None, f"Google API недоступен ({str(error)[:250]})"
+
+    model = _google_resolve_model(api_key)
+    for attempt in range(3):  # 1 попытка + максимум 2 переключения на актуальную модель при deprecation-ответах Google.
+        response, network_error = post_with_grounding(model)
+        if response is None:
+            return ToolResult(False, None, network_error or "Google API request failed.")
+
+        try:
+            data = response.json()
+        except ValueError:
+            return ToolResult(False, None, f"Google API вернул не-JSON ответ (HTTP {response.status_code}).")
+
+        if not response.ok:
+            error_block = data.get("error") or {}  # Google кладёт человекочитаемый текст в details[].message — достаём его, а не сырой dict.
+            message = ""
+            if isinstance(error_block, dict):
+                messages: List[str] = []
+                for item in (error_block.get("details") or []):
+                    if isinstance(item, dict) and item.get("message"):  # LocalizedMessage с текстом типа "API key not valid".
+                        messages.append(str(item["message"]))
+                primary = str(error_block.get("message") or "")
+                message = "; ".join(dict.fromkeys([m for m in (primary, *messages[:2]) if m]))
+
+            stale_model = any(marker in message.lower() for marker in ("no longer available", "not found"))  # Модель deprecated/недоступна — берём актуальную из списка API.
+            if attempt < 2 and stale_model:
+                new_model = _google_resolve_model(api_key, force_refresh=True)
+                if new_model != model:
+                    model = new_model
+                    continue
+            return ToolResult(False, None, f"Google API (HTTP {response.status_code}): {(message or '')[:400]}")
+
+        candidate = ((data.get("candidates") or [{}])[0]) if isinstance(data, dict) else {}
+        answer_parts: List[str] = []
+        for part in ((candidate.get("content") or {}).get("parts") or []):
+            text_value = str((part or {}).get("text") or "").strip() if isinstance(part, dict) else ""
+            if text_value and re.sub(r"\[\d+\]", "", text_value).strip():  # Маркеры цитат [1][2] режем — они мешают LLM.
+                answer_parts.append(re.sub(r" \[\d+]", " ", re.sub(r"\[\d+]", "", text_value)))
+
+        grounding_chunks = ((candidate.get("groundMetadata") or {}).get("groundingChunks")) or []
+        search_results: List[Dict[str, str]] = []
+        seen_urls = set()
+        for chunk in grounding_chunks:  # chunks бывают не только веб — берём поле web с uri/title.
+            web_block = (chunk.get("web") if isinstance(chunk, dict) else None) or {}
+            link = str(web_block.get("uri") or "").strip()
+            title = _normalize_search_text(str(web_block.get("title") or ""))[:280]
+            key = link.split("#", 1)[0].rstrip("/")
+            if not (link.startswith("http") and title) or key in seen_urls:
+                continue
+            seen_urls.add(key)
+            search_results.append({"title": title, "link": link, "snippet": ""})
+
+        formatted_body = _format_search_results(search_results, "Google Search API") if search_results else None
+        summary_block = ("\n\n".join(answer_parts).strip())[:1500]
+        if not formatted_body:  # Ссылок нет — если есть хотя бы текстовая сводка от Google, считаем поиск успешным.
+            if not summary_block:
+                return ToolResult(False, None, f"Google вернул пустую выдачу на запрос: {query.strip()[:200]}")
+
+        formatted_text = ""
+        if summary_block:
+            formatted_text += "Сводка по данным Google-поиска:\n" + summary_block
+        if formatted_body and isinstance(formatted_body.data, dict):  # Единый «синий» список под сводкой — тот же вид, что у других провайдеров.
+            formatted_text += ("\n\n" if formatted_text else "") + str(formatted_body.data.get("formatted") or "")
+
+        return ToolResult(True, {
+            "provider": "Google Search API",
+            "results": search_results,
+            "model_used": model,  # Отладочная метка: какая версия реально отработала.
+            "google_api": True,   # Марка для web.search_web: выдача Google уже отранжирована — не фильтруем её по совпадению слов.
+            "formatted": formatted_text,
+        }, None)
+
+    return ToolResult(False, None, f"Google API отвергал модель {model}: исчерпаны попытки переключения.")
 
 def _read_text_file_lines(path: str):
     encodings = ['utf-8', 'cp1251', 'cp866', 'latin-1']

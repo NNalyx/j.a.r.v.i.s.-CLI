@@ -2,7 +2,6 @@
 fastapi
 uvicorn[standard]
 requests
-fastembed>=0.9,<1
 pywebview
 playwright
 zeroconf>=0.132
@@ -13,6 +12,9 @@ Pillow
 # --- NLP (опционально, для заголовков чатов) ---
 spacy
 pytextrank
+
+# --- Local memory ---
+fastembed>=0.9.1,<1
 
 # --- OCR + UI Automation ---
 easyocr

@@ -17,13 +17,16 @@ import requests
 
 from jarvis_core.types import ToolResult
 
+from .google_browser import search_with_user_chrome
 from .utils import (
     _augment_web_error_message,
     _format_search_results,
     _search_with_bing,
+    _search_with_bing_web,
     _search_with_duckduckgo_html,
-    _search_with_google_playwright,
+    _search_with_gemini_grounding,
 )
+from .web_search_settings import get_google_api_key
 
 
 _MAX_TEXT_CHARS = 4000
@@ -210,22 +213,26 @@ def _filter_search_results(query: str, results: List[Dict[str, str]]) -> List[Di
         return []
 
     minimum_matches = 2 if len(terms) >= 3 else 1
-    scored = []
+    scored: List[tuple[float, Dict[str, str]]] = []
     seen = set()
     for result in results:
         title = str(result.get("title") or "").lower()
         snippet = str(result.get("snippet") or "").lower()
         url = str(result.get("link") or "").lower()
         matched = sum(any(term in field for field in (title, snippet, url)) for term in terms)
-        if matched < minimum_matches:
-            continue
         key = url.split("#", 1)[0].rstrip("/")
         if not key or key in seen:
             continue
         seen.add(key)
         scored.append((matched / len(terms), result))
+
+    # Сортировка устойчивая → при равных совпадениях сохраняется порядок выдачи самого провайдера.
     scored.sort(key=lambda item: item[0], reverse=True)
-    return [result for _score, result in scored[:10]]
+    accepted = [result for score, result in scored if score * len(terms) >= minimum_matches]
+    if not accepted:  # Длинный запрос редко повторяется целиком в сниппетах — берём лучшие по скорингу, а не пустоту.
+        accepted = [result for score, result in scored if score > 0]
+
+    return accepted[:10]
 
 
 def search_web(query: str) -> ToolResult:
@@ -242,15 +249,23 @@ def search_web(query: str) -> ToolResult:
                 result.data["search_seconds"] = round(time.perf_counter() - started, 2)
             return result
 
-        # Bing RSS is usually the fastest provider; validate it before returning.
-        providers = [("Bing RSS", lambda: _search_with_bing(query))]
-        providers.append(("duckduckgo", lambda: _search_with_duckduckgo_html(query)))
-        try:
-            import importlib.util
-            if importlib.util.find_spec("playwright") is not None:
-                providers.append(("google", lambda: _search_with_google_playwright(query)))
-        except (ImportError, ValueError):
-            pass
+        # Если в настройках задан Google API key — ВСЕ запросы идут через него (Gemini grounding).
+        # Выдача Google уже отранжирована, поэтому не прогоняем её через _filter_search_results.
+        if get_google_api_key():
+            api_result = _search_with_gemini_grounding(query)
+            if api_result.success and isinstance(api_result.data, dict):  # Успех — отдаём сразу, резервы не трогаем.
+                payload = {**api_result.data}
+                payload["search_seconds"] = round(time.perf_counter() - started, 2)
+                return ToolResult(True, payload, None)
+
+        # Порядок провайдеров: DuckDuckGo (работает через curl-фолбэк) и Bing RSS — первые;
+        # Chrome-profile и JS-Bing в конце, они медленные/блокируются с этого IP.
+        providers = [
+            ("duckduckgo-html", lambda: _search_with_duckduckgo_html(query)),
+            ("bing-rss", lambda: _search_with_bing(query)),
+            ("google-chrome-profile", lambda: search_with_user_chrome(query, timeout_ms=15_000)),
+            ("Bing Web", lambda: _search_with_bing_web(query)),
+        ]
 
         provider_errors = []
         saw_explicit_no_results = False

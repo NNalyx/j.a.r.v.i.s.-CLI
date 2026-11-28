@@ -6,6 +6,25 @@ from typing import Any, Dict, List
 from jarvis_core.types import ToolResult
 
 
+def _compact_command_output(value: str, command: str, char_limit: int) -> str:
+    lines = str(value or "").splitlines()
+    collapsed = []
+    index = 0
+    while index < len(lines):
+        end = index + 1
+        while end < len(lines) and lines[end] == lines[index]:
+            end += 1
+        collapsed.append(lines[index] if end - index == 1 else f"{lines[index]} (repeated {end - index} times)")
+        index = end
+    lines = collapsed
+    if re.search(r"(?:^|[|;&\s])(?:grep|rg|find)(?:\s|$)", command):
+        lines = lines[:50]
+    if len(lines) > 120:
+        omitted = len(lines) - 90
+        lines = lines[:25] + [f"[... {omitted} lines omitted ...]"] + lines[-65:]
+    return "\n".join(lines)[:char_limit]
+
+
 def run_cmd(command: str, cwd: str = "") -> ToolResult:
     """Выполнить команду в системной оболочке.
 
@@ -62,8 +81,8 @@ def run_cmd(command: str, cwd: str = "") -> ToolResult:
                     "command": raw_command,
                     "shell": shell_bin,
                     "cwd": workdir or os.getcwd(),
-                    "stdout": (result.stdout or "")[:5000],
-                    "stderr": (result.stderr or "")[:1000],
+                    "stdout": _compact_command_output(result.stdout or "", raw_command, 20000),
+                    "stderr": _compact_command_output(result.stderr or "", raw_command, 4000),
                     "returncode": result.returncode,
                 },
                 error=(result.stderr or result.stdout or f"Command exited with code {result.returncode}")[:500]

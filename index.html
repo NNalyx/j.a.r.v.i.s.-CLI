@@ -5,162 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Jarvis CLI</title>
   <script>window.API_TOKEN = "{{API_TOKEN}}";</script>
-  <link rel="stylesheet" href="/static/app.css?v=49">
-  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/atom-one-dark.min.css">
-  <style>
-    .system-check-banner {
-      position: relative;
-      margin: -18px -34px 16px -34px;
-      padding: 0;
-      background: rgba(0, 0, 0, 0.72);
-      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-      box-shadow: none;
-      backdrop-filter: blur(20px);
-      transition: opacity 0.35s cubic-bezier(0.4, 0, 0.2, 1), transform 0.35s cubic-bezier(0.4, 0, 0.2, 1);
-    }
-    .system-check-banner.hidden { display: none; }
-    .system-check-banner.error { border-bottom-color: rgba(255, 127, 127, 0.45); }
-    .system-check-banner.warning { border-bottom-color: rgba(255, 255, 255, 0.12); }
-    .system-check-banner::before {
-      content: "";
-      position: absolute;
-      inset: 0;
-      pointer-events: none;
-      background: radial-gradient(circle at 24px 24px, rgba(255, 255, 255, 0.06), transparent 24%);
-    }
-    .system-check-content {
-      position: relative;
-      max-width: 1100px;
-      margin: 0 auto;
-      padding: 10px 34px;
-    }
-    .system-check-header {
-      display: flex;
-      align-items: flex-start;
-      gap: 14px;
-    }
-    .system-check-icon {
-      flex: 0 0 auto;
-      width: 38px;
-      height: 38px;
-      display: grid;
-      place-items: center;
-      border-radius: 14px;
-      background: rgba(255, 255, 255, 0.04);
-      border: 1px solid rgba(255, 255, 255, 0.08);
-      font-size: 1.15rem;
-      transition: transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1), background 0.2s ease;
-    }
-    .system-check-banner:hover .system-check-icon { transform: scale(1.08); background: rgba(255, 255, 255, 0.07); }
-    .system-check-text { flex: 1; min-width: 0; }
-    .system-check-title {
-      font-family: "Segoe UI Variable Display", "Bahnschrift SemiBold", "Trebuchet MS", sans-serif;
-      font-weight: 700;
-      color: var(--text);
-      font-size: 1rem;
-      letter-spacing: -0.01em;
-    }
-    .system-check-message { color: var(--muted); font-size: 0.88rem; margin-top: 3px; line-height: 1.45; }
-    .system-check-close {
-      flex: 0 0 auto;
-      background: transparent;
-      border: none;
-      color: var(--muted);
-      font-size: 1.4rem;
-      line-height: 1;
-      cursor: pointer;
-      padding: 4px 8px;
-      border-radius: 8px;
-      transition: background 0.15s ease, color 0.15s ease;
-    }
-    .system-check-close:hover { color: var(--text); background: rgba(255, 255, 255, 0.08); }
-    .system-check-list {
-      margin: 14px 0 0 50px;
-      display: grid;
-      gap: 10px;
-    }
-    .system-check-issue {
-      background: rgba(255, 255, 255, 0.025);
-      border: 1px solid rgba(255, 255, 255, 0.06);
-      border-radius: 18px;
-      padding: 10px 12px;
-      transition: background 0.25s ease, border-color 0.25s ease, transform 0.25s cubic-bezier(0.34, 1.56, 0.64, 1);
-    }
-    .system-check-issue:hover { background: rgba(255, 255, 255, 0.045); border-color: rgba(255, 255, 255, 0.12); transform: translateX(4px); }
-    .system-check-issue.error { border-left: 3px solid rgba(255, 127, 127, 0.6); }
-    .system-check-issue.warning { border-left: 2px solid rgba(255, 255, 255, 0.18); }
-    .system-check-issue-header {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      justify-content: space-between;
-    }
-    .system-check-issue-title {
-      font-weight: 600;
-      color: var(--text);
-      font-size: 0.9rem;
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-    .system-check-issue-badge {
-      font-size: 0.65rem;
-      text-transform: uppercase;
-      letter-spacing: 0.08em;
-      padding: 3px 8px;
-      border-radius: 999px;
-      font-weight: 700;
-    }
-    .system-check-issue-badge.error { background: rgba(255, 127, 127, 0.15); color: #ffb3b3; }
-    .system-check-issue-badge.warning { background: rgba(255, 255, 255, 0.08); color: #c9c9cc; }
-    .system-check-issue-message { color: var(--muted); font-size: 0.82rem; margin-top: 5px; line-height: 1.45; }
-    .system-check-issue-actions { margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-    .system-check-issue-actions button {
-      font-size: 0.78rem;
-      padding: 7px 14px;
-      border-radius: 999px;
-      border: 1px solid rgba(255,255,255,0.1);
-      background: rgba(255,255,255,0.05);
-      color: var(--text);
-      cursor: pointer;
-      transition: background 0.2s ease, border-color 0.2s ease, transform 0.2s cubic-bezier(0.34, 1.56, 0.64, 1);
-    }
-    .system-check-issue-actions button:hover { background: rgba(255,255,255,0.1); border-color: rgba(255,255,255,0.18); transform: translateY(-1px); }
-    .system-check-issue-actions button.primary { background: rgba(255, 255, 255, 0.12); border-color: rgba(255, 255, 255, 0.22); }
-    .system-check-issue-actions button.primary:hover { background: rgba(255, 255, 255, 0.2); border-color: rgba(255, 255, 255, 0.3); }
-    .system-check-solution {
-      margin-top: 10px;
-      padding: 12px 14px;
-      background: rgba(255, 255, 255, 0.02);
-      border-radius: 14px;
-      border: 1px solid rgba(255, 255, 255, 0.05);
-    }
-    .system-check-solution.hidden { display: none; }
-    .system-check-solution-title {
-      font-size: 0.75rem;
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
-      color: var(--muted);
-      margin-bottom: 6px;
-      font-weight: 700;
-    }
-    .system-check-solution ol {
-      margin: 0;
-      padding-left: 18px;
-      color: #d7e3ec;
-      font-size: 0.82rem;
-      line-height: 1.55;
-    }
-    .system-check-solution li { margin: 3px 0; }
-    .system-check-solution code {
-      background: rgba(255, 255, 255, 0.08);
-      padding: 1px 5px;
-      border-radius: 5px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      font-size: 0.78rem;
-      color: #a5f3fc;
-    }
-  </style>
+  <link rel="stylesheet" href="/static/app.css?v={{ASSET_VERSION}}">
+  <link rel="stylesheet" href="/static/vendor/atom-one-dark.min.css"> <!-- локально: работает офлайн -->
 </head>
 <body>
   <div id="native-titlebar" class="native-titlebar" aria-label="Управление окном">
@@ -173,17 +19,10 @@
   </div>
   <!-- Загрузочный экран -->
   <div id="loading-screen" class="loading-screen">
-    <div class="loading-cubes" aria-hidden="true">
-      <div class="cube"></div>
-      <div class="cube"></div>
-      <div class="cube"></div>
-      <div class="cube"></div>
-      <div class="cube"></div>
-    </div>
     <div class="loading-content">
       <div class="loading-brand">
-        <div class="loading-brand-mark">▼</div>
-        <h1>Jarvis CLI</h1>
+        <div class="loading-brand-mark jarvis-mark" aria-hidden="true"></div>
+        <h1>Jarvis</h1>
       </div>
       <p class="loading-subtitle" id="startup-subtitle">Подготавливаю рабочее пространство…</p>
       
@@ -362,11 +201,8 @@
       <div class="model-boot-content">
         <div class="model-boot-reactor" aria-hidden="true">
           <div class="reactor-ring reactor-ring-outer"></div>
-          <div class="reactor-ring reactor-ring-inner"></div>
-          <div class="reactor-core"><span>▼</span></div>
-          <div class="reactor-orbit"></div>
+          <div class="reactor-core jarvis-mark"></div>
         </div>
-        <p class="model-boot-eyebrow">JARVIS MODEL CORE</p>
         <h2 id="model-boot-title">Запуск модели</h2>
         <p id="model-boot-message" class="model-boot-message">Проверяю выбранный пресет…</p>
         <ol id="model-boot-steps" class="model-boot-steps">
@@ -391,12 +227,12 @@
   </div>
 
   <div class="shell hidden">
-    <aside class="sidebar">
+    <aside id="chat-sidebar" class="sidebar">
       <div class="brand">
-        <div class="brand-mark">▼</div>
+        <div class="brand-mark jarvis-mark" aria-hidden="true"></div>
         <div class="brand-copy">
-          <div class="brand-kicker">Local agent</div>
           <h1>Jarvis</h1>
+          <div class="brand-kicker">Локальный агент</div>
         </div>
       </div>
 
@@ -434,7 +270,10 @@
       </button>
     </aside>
 
+    <div id="sidebar-overlay" class="sidebar-overlay hidden" aria-hidden="true"></div>
+
     <main class="workspace">
+
       <div id="system-check-banner" class="system-check-banner hidden" aria-live="polite">
         <div class="system-check-content">
           <div class="system-check-header">
@@ -450,12 +289,16 @@
       </div>
 
       <header class="hero">
+        <button id="sidebar-toggle-btn" class="sidebar-toggle hidden" type="button" aria-label="Список чатов" aria-controls="chat-sidebar">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <path d="M3 6h18"/><path d="M3 12h18"/><path d="M3 18h12"/>
+          </svg>
+        </button>
         <div class="hero-copy">
-          <div class="hero-kicker">Local Agent</div>
           <div id="hero-chat-title" class="hero-chat-title">Новый чат</div>
         </div>
         <div class="hero-actions">
-          <div class="hero-badge" id="hero-badge">offline</div>
+          <div class="hero-badge" id="hero-badge">Модель выключена</div>
         </div>
       </header>
 
@@ -493,23 +336,21 @@
               <div class="active-plan-empty">Нет активного плана</div>
             </div>
           </section>
-          <div class="execution-target-row">
-            <label for="execution-target-select">Выполнять на</label>
-            <select id="execution-target-select" aria-label="Устройство для выполнения запроса">
-              <option value="local">Это устройство</option>
-              <option value="add">＋ Подключить устройство…</option>
-            </select>
-            <span id="execution-target-status" aria-live="polite">Локальная модель</span>
-          </div>
-          <textarea id="message-input" placeholder="Напиши задачу для Jarvis..." rows="3"></textarea>
+          <div class="composer-surface">
+          <textarea id="message-input" aria-label="Сообщение Jarvis" placeholder="Опишите задачу или задайте вопрос…" rows="2"></textarea>
           <div id="paste-preview" class="paste-preview is-empty"></div>
           <div class="composer-bar">
             <div class="composer-left">
+              <div class="execution-target-row">
+                <select id="execution-target-select" aria-label="Устройство для выполнения запроса">
+                  <option value="local">Это устройство</option>
+                  <option value="add">＋ Подключить устройство…</option>
+                </select>
+                <span id="execution-target-status" aria-live="polite">Локальная модель</span>
+              </div>
               <div id="live-status" class="live-status is-idle">
-                <span class="live-status-orb" aria-hidden="true"></span>
-                <span class="spinner" aria-hidden="true"></span>
+                <span class="request-signal" aria-hidden="true"></span>
                 <span id="live-status-text">Готов к работе</span>
-                <span class="live-status-dots" aria-hidden="true"><span></span><span></span><span></span></span>
                 <span id="live-status-timer" class="live-status-timer hidden">0.0s</span>
               </div>
               <div id="live-status-progress" class="live-status-progress hidden">
@@ -546,35 +387,59 @@
                 </svg>
               </button>
               <button id="send-btn" type="submit" class="primary send-btn-icon" aria-label="Отправить">
-                <span class="send-btn-arrow" aria-hidden="true">➜</span>
+                <svg class="send-btn-arrow" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg>
               </button>
             </div>
+          </div>
           </div>
         </form>
       </section>
     </main>
   </div>
 
-  <div id="changes-backdrop" class="changes-backdrop hidden"></div>
-  <aside id="changes-drawer" class="changes-drawer hidden" aria-hidden="true">
+  <div id="changes-backdrop" class="changes-backdrop"></div>
+  <aside id="changes-drawer" class="changes-drawer" role="dialog" aria-modal="true" aria-labelledby="changes-title" aria-hidden="true" inert>
     <header class="changes-drawer-header">
-      <div><div class="hero-kicker">Agent activity</div><div class="panel-title">Изменения файлов</div></div>
+      <div>
+        <h2 id="changes-title">Изменения файлов</h2>
+        <p id="changes-summary"></p>
+      </div>
       <button id="changes-close-btn" class="icon-action" type="button" aria-label="Закрыть изменения">×</button>
     </header>
-    <div id="changes-file-list" class="changes-file-list"></div>
-    <pre id="changes-diff" class="changes-diff"></pre>
-    <footer class="changes-drawer-footer"><span id="changes-status"></span><button id="changes-rollback-btn" class="ghost" type="button">Откатить файл</button></footer>
+    <div class="changes-body">
+      <nav id="changes-file-list" class="changes-file-list" aria-label="Изменённые файлы"></nav>
+      <section class="changes-preview" aria-labelledby="changes-path">
+        <div class="changes-preview-header">
+          <h3 id="changes-path"></h3>
+          <span id="changes-state" class="changes-state"></span>
+        </div>
+        <div id="changes-diff" class="changes-diff" tabindex="0" aria-label="Изменённые строки"></div>
+      </section>
+    </div>
+    <footer class="changes-drawer-footer">
+      <p id="changes-status" role="status"></p>
+      <button id="changes-rollback-btn" type="button">Откатить файл</button>
+    </footer>
   </aside>
 
   <div id="settings-backdrop" class="settings-backdrop hidden"></div>
   <aside id="settings-drawer" class="settings-drawer hidden" aria-hidden="true">
     <div class="settings-drawer-header">
-      <div>
-        <div class="hero-kicker">Control Panel</div>
-        <div class="panel-title">Настройки</div>
-      </div>
+      <h2 class="panel-title">Настройки</h2>
       <button id="settings-close-btn" class="icon-action" type="button" aria-label="Закрыть настройки">×</button>
     </div>
+
+    <section class="panel accent settings-panel">
+      <div class="panel-title">Сжатие контекста</div>
+      <p class="hint">Автоматический режим при заполнении контекста. Smart работает без модели; классический использует активную модель.</p>
+      <label class="label" for="compaction-mode-select">Автоматическое сжатие</label>
+      <select id="compaction-mode-select">
+        <option value="smart">Smart · без модели</option>
+        <option value="llm">Классическое · активная модель</option>
+      </select>
+      <p class="hint">Ручной запуск: ⌘/Ctrl + Shift + K. В меню чата можно выбрать режим отдельно.</p>
+      <span id="compaction-settings-status" class="hint" aria-live="polite"></span>
+    </section>
 
     <section class="panel accent settings-panel">
       <div class="panel-title">Голос</div>
@@ -656,6 +521,25 @@
       </div>
     </section>
 
+    <section class="panel accent settings-panel" id="web-search-settings-panel">
+      <div class="panel-title">Поиск в интернете</div>
+      <p class="hint" id="web-search-status">Загрузка…</p>
+      <label class="label" for="google-api-key-input">Google API key (Gemini)</label>
+      <input id="google-api-key-input" class="text-input" type="password" autocomplete="off" spellcheck="false" placeholder="Вставьте ключ из AI Studio…">
+      <div class="telegram-account-actions">
+        <button id="web-search-save-btn" type="button" class="primary">Сохранить</button>
+        <button id="web-search-clear-btn" type="button" class="ghost hidden">Убрать ключ</button>
+      </div>
+      <details class="remote-manual-address web-search-help">
+        <summary>Как получить ключ (бесплатно, ~2 минуты)</summary>
+        <ol class="hint" style="margin: 8px 0 4px; padding-left: 18px;">
+          <li>Откройте <strong>aistudio.google.com/apikey</strong> и войдите своим Google-аккаунтом.</li>
+          <li>Нажмите «Create API key» → «Next», скопируйте ключ (начинается с AIza…).</li>
+          <li>Вставьте его в поле выше и нажмите «Сохранить». После этого все веб-поиски Jarvis идут через Google Search; при ошибке или переполнении квоты включается прежняя цепочка провайдеров.</li>
+        </ol>
+      </details>
+
+    </section>
     <section class="panel accent settings-panel">
       <div class="panel-title">Telegram-аккаунт</div>
       <p class="hint" id="telegram-account-hint">Управление личным Telegram-аккаунтом через Telethon.</p>
@@ -826,7 +710,7 @@
     </article>
   </template>
 
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
-  <script src="/static/app.js?v=66"></script>
+  <script src="/static/vendor/highlight.min.js"></script> <!-- локально: работает офлайн -->
+  <script src="/static/app.js?v={{ASSET_VERSION}}"></script>
 </body>
 </html>

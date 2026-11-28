@@ -798,6 +798,10 @@ class UI:
         sys.stdout.flush()
 
     @staticmethod
+    def print_generation_step(tokens: Optional[int] = None):
+        """Web UI hook. The console already reports generation progress."""
+
+    @staticmethod
     def print_input_prompt() -> str:
         """Вывести приглашение ко вводу и вернуть текст"""
         try:

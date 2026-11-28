@@ -19,7 +19,7 @@ import webbrowser
 from copy import deepcopy
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 
 import requests
 import uvicorn
@@ -55,7 +55,7 @@ from jarvis_core import state
 from jarvis_core.types import ToolResult
 from jarvis_tools.definitions import CLIENT_LOCAL_TOOL_NAMES, TOOLS_MAP
 from jarvis_tools.background import list_background_tasks, stop_background_task
-from jarvis_tools.change_tracking import begin_change_session, finish_change_session, rollback_change
+from jarvis_tools.change_tracking import apply_file_change, begin_change_session, finish_change_session, get_change_review
 from jarvis_fast_mode import FastCommandRouter
 
 from jarvis_cli_gui import (
@@ -189,7 +189,7 @@ active_stream_bridge = None
 active_chat_id: Optional[str] = None
 
 AUTO_COMPACTION_THRESHOLD = 0.85
-AUTO_COMPACTION_KEEP_MESSAGES = 1
+AUTO_COMPACTION_KEEP_MESSAGES = 4
 AUTO_COMPACTION_MAX_ATTEMPTS_PER_TURN = 3
 
 # User-prompt state for synchronous ask_user tool
@@ -699,11 +699,11 @@ async def api_token_middleware(request, call_next):
         token = request.headers.get("X-API-Token") or request.query_params.get("token")
         api_ok = bool(token and secrets.compare_digest(token, API_TOKEN))
         remote_ok = False
-        if token and path in {
+        if token and (path in {
             "/api/chat/stream", "/api/chat/stop", "/api/user-response",
             "/api/changes/rollback", "/api/remote/peer",
             "/api/remote/tools/catalog", "/api/remote/tools/execute",
-        }:
+        } or (request.method == "GET" and re.fullmatch(r"/api/changes/[0-9a-f]{32}", path))):
             with remote_pair_lock:
                 remote_ok = token in remote_peer_tokens
             if remote_ok:
@@ -749,11 +749,14 @@ class RemoteProxyRequest(BaseModel):
 class RemoteToolExecuteRequest(BaseModel):
     name: str
     arguments: Dict[str, Any] = Field(default_factory=dict)
+    change_turn_id: Optional[str] = Field(default=None, max_length=64)
 
 
 class RollbackChangeRequest(BaseModel):
     session_id: str
     path: str
+    action: Literal["rollback", "restore"] = "rollback"
+    review_id: Optional[str] = None
 
 
 class CreateChatRequest(BaseModel):
@@ -773,6 +776,11 @@ class EditMessageRequest(BaseModel):
 class SummarizeChatRequest(BaseModel):
     keep_last_n: int = 1
     max_summary_tokens: int = 2048
+    mode: str = "llm"
+
+
+class CompactionSettingsRequest(BaseModel):
+    mode: str = "smart"
 
 
 class RenameChatRequest(BaseModel):
@@ -839,6 +847,11 @@ class AppModeRequest(BaseModel):
 
 class ASRSettingsRequest(BaseModel):
     engine_key: str
+
+
+class WebSearchSettingsRequest(BaseModel):
+    api_key: Optional[str] = None  # Новый ключ Google (Gemini API). Пустая строка — очистить.
+    clear: bool = False            # Явный флаг очистки без передачи поля api_key.
 
 
 class SystemCheckFixRequest(BaseModel):
@@ -1244,9 +1257,13 @@ def _build_transcript_for_summary(
             kept_messages = []
             to_summarize = body
     elif keep_last_n > 1 and len(body) > keep_last_n:
-        keep_start = len(body) - keep_last_n
-        while keep_start > 0 and body[keep_start].get("role") != "user":
-            keep_start -= 1
+        user_indexes = [index for index, message in enumerate(body) if message.get("role") == "user"]
+        if len(user_indexes) >= keep_last_n:
+            keep_start = user_indexes[-keep_last_n]
+        else:
+            keep_start = max(0, len(body) - keep_last_n)
+            while keep_start > 0 and body[keep_start].get("role") != "user":
+                keep_start -= 1
         kept_messages = body[keep_start:]
         to_summarize = body[:keep_start]
     else:
@@ -1298,10 +1315,127 @@ def _compact_chat_context(
     chat_id: str,
     keep_last_n: int = AUTO_COMPACTION_KEEP_MESSAGES,
     max_summary_tokens: int = 2048,
+    mode: str = "llm",
+    previous_used: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Summarize conversation history and retain the latest user request."""
+    """Compact conversation history, using the active model only in llm mode."""
     record = _load_chat_record(chat_id)
+    agent = desktop_app.agent
+    before_used = max(0, int(previous_used)) if previous_used is not None else None
+    if before_used is None:
+        try:
+            before_usage = agent.get_exact_context_usage()
+            if isinstance(before_usage, dict):
+                before_used = max(0, int(before_usage.get("used")))
+        except Exception:
+            before_used = None
+
+    def measure_compacted_tokens() -> Optional[int]:
+        agent._invalidate_context_usage()
+        try:
+            usage = agent.get_exact_context_usage()
+            return max(0, int(usage.get("used"))) if isinstance(usage, dict) else None
+        except Exception:
+            return None
+
     with chat_lock:
+        mode = str(mode or "llm").strip().lower()
+        if mode not in {"smart", "llm"}:
+            mode = "smart"
+        if mode == "smart":
+            messages = desktop_app.agent.messages
+            body = messages[1:] if messages and messages[0].get("role") == "system" else messages
+            user_indexes = [i for i, message in enumerate(body) if message.get("role") == "user"]
+            # Keep the latest two complete user turns byte-for-byte. During an
+            # active agent run this includes every thought/tool exchange for
+            # the current task, so compaction only rewrites older history.
+            if len(user_indexes) >= 2:
+                cutoff = user_indexes[-2]
+            elif user_indexes:
+                cutoff = user_indexes[-1]
+            else:
+                cutoff = len(body)
+            old = body[:cutoff]
+            recent = deepcopy(body[cutoff:])
+            call_metadata: Dict[str, Tuple[str, str]] = {}
+            for message in old:
+                if message.get("role") != "assistant":
+                    continue
+                for call in message.get("tool_calls") or []:
+                    function = call.get("function") if isinstance(call, dict) else {}
+                    if isinstance(function, dict):
+                        call_metadata[str(call.get("id") or "")] = (
+                            str(function.get("name") or "tool"),
+                            str(function.get("arguments") or "{}")[:320],
+                        )
+            tool_result_ids = {
+                str(message.get("tool_call_id") or "")
+                for message in old
+                if message.get("role") == "tool"
+            }
+            summary_lines = []
+            for message in old:
+                role = str(message.get("role") or "")
+                if role == "assistant":
+                    calls = []
+                    for call in message.get("tool_calls") or []:
+                        fn = call.get("function") if isinstance(call, dict) else {}
+                        if isinstance(fn, dict):
+                            name = str(fn.get("name") or "tool")
+                            arguments = str(fn.get("arguments") or "{}")[:320]
+                            if str(call.get("id") or "") not in tool_result_ids:
+                                calls.append(f"[{name}: {arguments} -> no recorded result]")
+                    text = desktop_app.agent._strip_thinking_tags(
+                        _extract_text_from_agent_content(message.get("content"))
+                    )
+                    if calls or text:
+                        summary_lines.extend(calls)
+                        if text:
+                            summary_lines.append("Assistant: " + " ".join(text.splitlines()[:2])[:350])
+                elif role == "user":
+                    text = _extract_text_from_agent_content(message.get("content"))
+                    if text:
+                        summary_lines.append("User: " + " ".join(text.splitlines())[:700])
+                elif role == "tool":
+                    name, arguments = call_metadata.get(
+                        str(message.get("tool_call_id") or ""),
+                        (str(message.get("name") or "tool"), "{}"),
+                    )
+                    output = desktop_app.agent._strip_thinking_tags(
+                        _extract_text_from_agent_content(message.get("content"))
+                    )
+                    outcome = " ".join(line.strip() for line in output.splitlines() if line.strip())[:280]
+                    summary_lines.append(f"[{name}: {arguments} -> {outcome or 'done'}]")
+                elif role == "system":
+                    prior_summary = desktop_app.agent._strip_thinking_tags(
+                        _extract_text_from_agent_content(message.get("content"))
+                    )
+                    if prior_summary:
+                        summary_lines.append("Earlier compacted state: " + " ".join(prior_summary.splitlines())[:4000])
+            smart_summary = ("\n".join(summary_lines[-120:])[:16000]
+                             or "Earlier turns compacted; continue from the recent conversation.")
+            compacted_system = (
+                "## Smart compacted conversation context\n"
+                "Deterministic summary; no model call was used.\n\n" + smart_summary
+            )
+            desktop_app.agent.messages = [messages[0], {"role": "system", "content": compacted_system}, *deepcopy(recent)] if messages and messages[0].get("role") == "system" else [{"role": "system", "content": compacted_system}, *deepcopy(recent)]
+            compacted_used = measure_compacted_tokens()
+            existing_ui = record.get("ui_messages") if isinstance(record.get("ui_messages"), list) else []
+            latest_user_ui = next((deepcopy(item) for item in reversed(existing_ui) if isinstance(item, dict) and item.get("role") == "user"), None)
+            compacted_ui = [{"role": "system", "body": "Контекст компактно сжат алгоритмически, без вызова модели.", "images": []}]
+            if latest_user_ui is not None:
+                compacted_ui.append(latest_user_ui)
+            saved = _save_chat_state(chat_id, ui_messages=compacted_ui)
+            return {
+                "ok": True,
+                "summary": smart_summary,
+                "record": saved,
+                "kept_messages": len(recent),
+                "mode": "smart",
+                "compacted_used": compacted_used,
+                "compaction_ratio": (compacted_used / before_used) if compacted_used is not None and before_used else None,
+            }
+
         transcript, kept_messages = _build_transcript_for_summary(
             desktop_app.agent.messages, keep_last_n=keep_last_n
         )
@@ -1320,9 +1454,11 @@ def _compact_chat_context(
     ]
     summary_prompt = (
         "Summarize this coding-agent conversation for another model that must continue the work. "
-        "Preserve concrete facts, user requirements, files and symbols touched, changes already made, "
-        "commands/tests and their outcomes, unresolved errors, active plan, and the next best action. "
-        "Do not invent facts. Use compact structured headings in the same language as the conversation.\n\n"
+        "Return exactly these five compact sections, in the conversation's language: "
+        "(1) Цель и ограничения; (2) Изменённые файлы и строки; "
+        "(3) Провалившиеся попытки и точные тексты ошибок; "
+        "(4) Найденные сигнатуры/зависимости; (5) Следующий шаг. "
+        "Preserve exact error text. Do not invent facts.\n\n"
         + "Runtime state:\n" + "\n".join(runtime_text)
         + "\n\nConversation:\n" + transcript
     )
@@ -1371,7 +1507,7 @@ def _compact_chat_context(
             {"role": "system", "content": compacted_system},
             *deepcopy(kept_messages),
         ]
-        desktop_app.agent._invalidate_context_usage()
+        compacted_used = measure_compacted_tokens()
 
     existing_ui = record.get("ui_messages") if isinstance(record.get("ui_messages"), list) else []
     latest_user_ui = next(
@@ -1386,7 +1522,112 @@ def _compact_chat_context(
     if latest_user_ui is not None:
         compacted_ui.append(latest_user_ui)
     saved = _save_chat_state(chat_id, ui_messages=compacted_ui)
-    return {"ok": True, "summary": summary, "record": saved, "kept_messages": len(kept_messages)}
+    return {
+        "ok": True,
+        "summary": summary,
+        "record": saved,
+        "kept_messages": len(kept_messages),
+        "mode": "llm",
+        "compacted_used": compacted_used,
+        "compaction_ratio": (compacted_used / before_used) if compacted_used is not None and before_used else None,
+    }
+
+
+def _cascade_compact_active_context(
+    chat_id: str,
+    used: int,
+    phase_callback: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+) -> Dict[str, Any]:
+    """Compact old turns algorithmically, then brief that compact log with the active model."""
+    agent = desktop_app.agent
+    current_messages = getattr(agent, "messages", [])
+    body = current_messages[1:] if current_messages and current_messages[0].get("role") == "system" else current_messages
+    user_indexes = [index for index, message in enumerate(body) if message.get("role") == "user"]
+    old_cutoff = user_indexes[-2] if len(user_indexes) >= 2 else (user_indexes[-1] if user_indexes else len(body))
+    if not body[:old_cutoff]:
+        return {
+            "ok": False,
+            "reason": "В истории нет старых ходов для сжатия; мысли и шаги текущей задачи оставлены нетронутыми.",
+        }
+    result = _compact_chat_context(
+        chat_id,
+        keep_last_n=AUTO_COMPACTION_KEEP_MESSAGES,
+        max_summary_tokens=2048,
+        mode="smart",
+        previous_used=used,
+    )
+    if not result.get("ok"):
+        return result
+
+    algorithm_log = str(result.get("summary") or "").strip()
+    if not algorithm_log:
+        result["brief_warning"] = "Алгоритмическая выжимка пуста; сохранён исходный компактный контекст."
+        return result
+
+    if callable(phase_callback):
+        phase_callback("brief", {"algorithm_chars": len(algorithm_log)})
+
+    payload = {
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "Составь краткую техническую выжимку для продолжения работы coding-агента. "
+                    "Отвечай на языке исходного журнала, строго тремя разделами: "
+                    "1) Главная цель задачи; 2) Изменённые файлы и что сделано; "
+                    "3) Текущая точка остановки и оставшиеся ошибки/следующий шаг. "
+                    "Сохраняй важные пути, имена символов и точные тексты ошибок. "
+                    "Не добавляй выдуманных сведений. Не более 400 токенов."
+                ),
+            },
+            {"role": "user", "content": algorithm_log},
+        ],
+        "max_tokens": 448,
+        "temperature": 0.1,
+        "top_p": 0.9,
+        "stream": False,
+    }
+    try:
+        response = requests.post(
+            agent.api_url,
+            json=payload,
+            headers={"Content-Type": "application/json"},
+            timeout=(8, 180),
+        )
+        response.raise_for_status()
+        data = response.json()
+        brief = str(
+            (data.get("choices") or [{}])[0].get("message", {}).get("content", "")
+            or data.get("content", "")
+        ).strip()
+        brief = agent._strip_thinking_tags(brief)
+        if not brief:
+            raise ValueError("Активная модель вернула пустую выжимку")
+
+        with chat_lock:
+            summary_index = 1 if agent.messages and agent.messages[0].get("role") == "system" else 0
+            if summary_index >= len(agent.messages) or agent.messages[summary_index].get("role") != "system":
+                agent.messages.insert(summary_index, {"role": "system", "content": ""})
+            agent.messages[summary_index]["content"] = (
+                "## Compacted task brief\n"
+                "Technical handoff generated by the active model; preserve these facts when continuing.\n\n"
+                + brief
+            )
+            agent._invalidate_context_usage()
+            exact_after = agent.get_exact_context_usage()
+            compacted_used = max(0, int(exact_after.get("used"))) if isinstance(exact_after, dict) else None
+        result["record"] = _save_chat_state(chat_id)
+        result["summary"] = brief
+        result["compacted_used"] = compacted_used
+        result["compaction_ratio"] = (compacted_used / used) if compacted_used is not None and used else None
+        result["briefed"] = True
+        return result
+    except Exception as exc:
+        # Keep the deterministic reduction and continue the active task even if
+        # the optional brief request fails.
+        result["briefed"] = False
+        result["brief_warning"] = str(exc)[:240]
+        return result
 
 
 def _auto_compaction_threshold(capacity: int, max_tokens: int) -> int:
@@ -1614,6 +1855,8 @@ def _normalize_ui_messages(
                 "startedAt": int(entry.get("startedAt") or 0),
                 "mode": str(entry.get("mode") or "done"),
                 "activityLabel": str(entry.get("activityLabel") or ""),
+                "stepTokens": max(0, int(entry.get("stepTokens") or 0)),
+                "stepTokensExact": bool(entry.get("stepTokensExact")),
                 "lastEventKind": str(entry.get("lastEventKind") or "thinking"),
             })
             continue
@@ -1630,7 +1873,7 @@ def _normalize_ui_messages(
         change_review = entry.get("change_review")
         if role == "assistant" and isinstance(change_review, dict):
             review_files: List[Dict[str, Any]] = []
-            for file_entry in (change_review.get("files") or [])[:30]:
+            for file_entry in change_review.get("files") or []:
                 if not isinstance(file_entry, dict):
                     continue
                 diff_text = str(file_entry.get("diff") or "")
@@ -1640,11 +1883,17 @@ def _normalize_ui_messages(
                     "path": str(file_entry.get("path") or ""),
                     "diff": diff_text,
                     "created": bool(file_entry.get("created")),
+                    "deleted": bool(file_entry.get("deleted")),
+                    "binary": bool(file_entry.get("binary")),
+                    "state": "rolled_back" if file_entry.get("state") == "rolled_back" else "applied",
+                    "remote_session_id": str(file_entry.get("remote_session_id") or ""),
                     "rollback_available": bool(file_entry.get("rollback_available", True)),
                 })
             if review_files:
                 entry_out["change_review"] = {
                     "id": str(change_review.get("id") or ""),
+                    "remote_model": bool(change_review.get("remote_model")),
+                    "local_review_id": str(change_review.get("local_review_id") or ""),
                     "files": review_files,
                 }
         normalized.append(entry_out)
@@ -2662,60 +2911,6 @@ def _extract_context_capacity() -> int:
     return default_capacity
 
 
-def _estimate_context_used() -> int:
-    agent = desktop_app.agent
-
-    # Если агент уже получал timings от сервера или fallback, используем
-    # точное значение prompt_n (+ предыдущий predicted_n) как оценку контекста.
-    exact = getattr(agent, "last_exact_context_tokens", None)
-    exact_fingerprint = getattr(agent, "last_exact_context_fingerprint", None)
-    if (
-        isinstance(exact, int)
-        and exact > 0
-        and exact_fingerprint
-        and exact_fingerprint == agent._context_history_fingerprint()
-    ):
-        return exact
-
-    total = 0
-
-    for message in getattr(agent, "messages", []):
-        role = message.get("role", "")
-        total += agent._estimate_tokens(role)
-
-        content = message.get("content", "")
-        if isinstance(content, str):
-            total += agent._estimate_tokens(content)
-        elif isinstance(content, list):
-            for item in content:
-                if not isinstance(item, dict):
-                    total += agent._estimate_tokens(str(item))
-                    continue
-                if "text" in item:
-                    total += agent._estimate_tokens(item.get("text", ""))
-                elif "image_url" in item:
-                    total += 256
-        else:
-            total += agent._estimate_tokens(str(content))
-
-        tool_calls = message.get("tool_calls", [])
-        if tool_calls:
-            total += agent._estimate_tokens(json.dumps(tool_calls, ensure_ascii=False))
-
-        tool_call_id = message.get("tool_call_id")
-        if tool_call_id:
-            total += agent._estimate_tokens(str(tool_call_id))
-
-    try:
-        total += agent._estimate_tokens(
-            json.dumps(agent.get_active_tools_definition(), ensure_ascii=False)
-        )
-    except Exception:
-        pass
-
-    return total
-
-
 def _build_context_payload() -> Dict[str, Any]:
     capacity = _extract_context_capacity()
     exact_usage = None
@@ -2744,7 +2939,7 @@ def _build_context_payload() -> Dict[str, Any]:
             exact_used = None
 
     is_exact = exact_used is not None
-    used = exact_used if is_exact else _estimate_context_used()
+    used = exact_used if is_exact else 0
     free = max(capacity - used, 0)
     ratio = (used / capacity) if capacity else 0.0
     return {
@@ -2754,11 +2949,7 @@ def _build_context_payload() -> Dict[str, Any]:
         "free": free,
         "usage_ratio": ratio,
         "exact": is_exact,
-        "source": (
-            exact_usage.get("source", "server_tokenizer")
-            if is_exact and isinstance(exact_usage, dict)
-            else "local_estimate"
-        ),
+        "source": exact_usage.get("source", "server_tokenizer") if is_exact and isinstance(exact_usage, dict) else "tokenizer_unavailable",
     }
 def _image_file_to_data_url(path: Optional[str]) -> Optional[str]:
     if not path or not os.path.isfile(path):
@@ -2863,6 +3054,7 @@ class WebStreamBridge:
             "print_agent_status": UI.print_agent_status,
             "print_prompt_progress": UI.print_prompt_progress,
             "print_decode_progress": UI.print_decode_progress,
+            "print_generation_step": UI.print_generation_step,
             "print_status": UI.print_status,
             "print_error": UI.print_error,
             "print_separator": UI.print_separator,
@@ -3049,6 +3241,9 @@ class WebStreamBridge:
         UI.print_agent_status = staticmethod(agent_status)
         UI.print_prompt_progress = staticmethod(print_prompt_progress)
         UI.print_decode_progress = staticmethod(print_decode_progress)
+        UI.print_generation_step = staticmethod(
+            lambda tokens=None: self.push("generation_start" if tokens is None else "generation_usage", tokens=tokens)
+        )
         UI.print_status = staticmethod(status)
         UI.print_error = staticmethod(error)
         UI.print_separator = staticmethod(lambda style="double": None)
@@ -3080,6 +3275,7 @@ class WebStreamBridge:
             UI.print_agent_status = self.originals["print_agent_status"]
             UI.print_prompt_progress = self.originals["print_prompt_progress"]
             UI.print_decode_progress = self.originals["print_decode_progress"]
+            UI.print_generation_step = self.originals["print_generation_step"]
             UI.print_status = self.originals["print_status"]
             UI.print_error = self.originals["print_error"]
             UI.print_separator = self.originals["print_separator"]
@@ -3102,6 +3298,16 @@ def root():
         return FileResponse(index_path)
     # Подставляем случайный API-токен для фронтенда
     html = html.replace('{{API_TOKEN}}', API_TOKEN)
+    # Единая версия статики и шаблона, чтобы кеш не смешивал разные версии интерфейса.
+    try:
+        _ver = int(max(
+            os.path.getmtime(os.path.join(BASE_DIR, "app.css")),
+            os.path.getmtime(os.path.join(BASE_DIR, "app.js")),
+            os.path.getmtime(index_path),
+        ))
+    except OSError:
+        _ver = 0
+    html = html.replace('{{ASSET_VERSION}}', str(_ver))
     return HTMLResponse(content=html)
 
 
@@ -3414,6 +3620,9 @@ def api_edit_message(chat_id: str, request: EditMessageRequest):
 
 @app.post("/api/chats/{chat_id}/summarize")
 def api_summarize_chat(chat_id: str, request: SummarizeChatRequest):
+    mode = str(request.mode or "").strip().lower()
+    if mode not in {"smart", "llm"}:
+        raise HTTPException(status_code=400, detail="Режим должен быть smart или llm.")
     chat_id = _safe_chat_id(chat_id)
     _activate_chat(chat_id)
 
@@ -3421,13 +3630,14 @@ def api_summarize_chat(chat_id: str, request: SummarizeChatRequest):
         if active_stream_bridge is not None:
             raise HTTPException(status_code=409, detail="Generation is in progress. Please stop it first.")
 
-    if not desktop_app.agent.check_health():
+    if mode == "llm" and not desktop_app.agent.check_health():
         raise HTTPException(status_code=503, detail="LLM server is offline. Start a model first.")
 
     result = _compact_chat_context(
         chat_id,
         keep_last_n=request.keep_last_n,
         max_summary_tokens=request.max_summary_tokens,
+        mode=mode,
     )
     if not result.get("ok"):
         reason = result.get("reason") or "Summarization failed"
@@ -3438,9 +3648,30 @@ def api_summarize_chat(chat_id: str, request: SummarizeChatRequest):
     return {
         "ok": True,
         "summary": result["summary"],
+        "mode": result.get("mode", mode),
         "chat": _chat_summary(record),
         "active_chat_id": record["id"],
     }
+
+
+@app.get("/api/settings/compaction")
+def api_get_compaction_settings():
+    config = config_manager.read_config() or {}
+    mode = str(config.get("compaction_mode") or "smart").lower()
+    if mode not in {"smart", "llm"}:
+        mode = "smart"
+    return {"ok": True, "mode": mode}
+
+
+@app.post("/api/settings/compaction")
+def api_set_compaction_settings(request: CompactionSettingsRequest):
+    mode = str(request.mode or "").strip().lower()
+    if mode not in {"smart", "llm"}:
+        raise HTTPException(status_code=400, detail="Режим должен быть smart или llm.")
+    config = config_manager.read_config() or config_manager.default_config()
+    config["compaction_mode"] = mode
+    config_manager.write_config(config)
+    return {"ok": True, "mode": mode}
 
 
 @app.get("/api/models")
@@ -3763,6 +3994,41 @@ def api_set_tts(request: TTSSettingsRequest):
     }
 
 
+def _web_search_settings_payload() -> Dict[str, Any]:
+    """Текущее состояние настройки Google-поиска для UI (ключ маскируется)."""
+    from jarvis_tools.web_search_settings import get_google_api_key, mask_api_key
+
+    api_key = get_google_api_key()
+    return {
+        "configured": bool(api_key),
+        "google_api_key_masked": mask_api_key(api_key) if api_key else "",
+        "note": "Поиск идёт через Google Search API (Gemini grounding). Без ключа — прежняя цепочка провайдеров.",
+    }
+
+
+@app.get("/api/settings/web-search")
+def api_get_web_search_settings():
+    return {"ok": True, **_web_search_settings_payload()}
+
+
+@app.post("/api/settings/web-search")
+def api_set_web_search_settings(request: WebSearchSettingsRequest):
+    from jarvis_tools.web_search_settings import set_google_api_key
+
+    try:
+        if request.clear or (request.api_key is not None and not str(request.api_key).strip()):
+            set_google_api_key("")  # Удаляет файл секрета.
+        elif request.api_key is not None:
+            key = str(request.api_key).strip()
+            if len(key) < 10:
+                raise ValueError("Слишком короткий ключ — скопируйте его целиком из AI Studio.")
+            set_google_api_key(key)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error))
+
+    return {"ok": True, **_web_search_settings_payload()}
+
+
 @app.post("/api/settings/asr")
 def api_set_asr(request: ASRSettingsRequest):
     engine_key = str(request.engine_key or "").strip()
@@ -3978,7 +4244,8 @@ def api_remote_tools_catalog(request: Request):
 @app.post("/api/remote/tools/execute")
 def api_remote_tools_execute(request: RemoteToolExecuteRequest, http_request: Request):
     global remote_activity_count
-    if not getattr(http_request.state, "remote_peer_id", None):
+    peer_id = getattr(http_request.state, "remote_peer_id", None)
+    if not peer_id:
         raise HTTPException(status_code=403, detail="Требуется сопряжённое устройство.")
     with remote_activity_lock:
         remote_activity_count += 1
@@ -3993,7 +4260,7 @@ def api_remote_tools_execute(request: RemoteToolExecuteRequest, http_request: Re
             allowed_names = (set(TOOLS_MAP) | {"set_working_directory"}) & advertised_names
             if request.name not in allowed_names:
                 raise HTTPException(status_code=400, detail=f"Инструмент {request.name!r} недоступен на этом устройстве.")
-            change_session = begin_change_session()
+            change_session = begin_change_session(peer_id, delegated=True, turn_id=request.change_turn_id)
             try:
                 result = desktop_app.agent.execute_tool(request.name, request.arguments)
             finally:
@@ -4161,8 +4428,13 @@ def api_remote_chat_stream(request: ChatRequest):
         response.close()
         raise HTTPException(status_code=response.status_code, detail=detail)
 
+    with chat_lock:
+        local_review = begin_change_session()
+        finish_change_session(local_review)
+
     def relay():
         try:
+            yield f"data: {json.dumps({'event': 'change_scope', 'review_id': local_review.id})}\n\n"
             for chunk in response.iter_content(chunk_size=4096):
                 if chunk:
                     yield chunk
@@ -4197,19 +4469,39 @@ def api_remote_user_response(request: RemoteProxyRequest):
         raise HTTPException(status_code=502, detail=f"Не удалось передать ответ Jarvis: {exc}") from exc
 
 
-@app.post("/api/remote/changes/rollback")
-def api_remote_changes_rollback(request: RollbackChangeRequest):
+def _proxy_change_request(method, path, payload=None):
     connection = _remote_connection_or_error()
     try:
-        response = requests.post(
-            f"{connection['host']}/api/changes/rollback",
+        response = requests.request(
+            method,
+            f"{connection['host']}/api/changes/{path}",
             headers={"X-API-Token": connection["token"]},
-            json=request.dict(),
+            json=payload,
             timeout=12,
         )
         return JSONResponse(response.json(), status_code=response.status_code)
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Не удалось отменить изменение на удалённом устройстве: {exc}") from exc
+    except (requests.RequestException, ValueError) as exc:
+        raise HTTPException(status_code=502, detail="Не удалось получить ответ от сопряжённого устройства") from exc
+
+
+@app.get("/api/remote/changes/{session_id}")
+def api_remote_get_changes(session_id: str, review_id: Optional[str] = None):
+    if not re.fullmatch(r"[0-9a-f]{32}", session_id):
+        raise HTTPException(status_code=404, detail="Сводка изменений не найдена")
+    if review_id and not get_change_review(review_id):
+        raise HTTPException(status_code=404, detail="Доступны изменения последнего цикла")
+    return _proxy_change_request("GET", session_id)
+
+
+@app.post("/api/remote/changes/rollback")
+def api_remote_changes_rollback(request: RollbackChangeRequest):
+    payload = request.model_dump(exclude={"review_id"})
+    if not request.review_id:
+        return _proxy_change_request("POST", "rollback", payload)
+    with chat_lock:
+        if not get_change_review(request.review_id):
+            raise HTTPException(status_code=409, detail="Доступны изменения последнего цикла")
+        return _proxy_change_request("POST", "rollback", payload)
 
 
 @app.post("/api/voice/reset")
@@ -4505,7 +4797,7 @@ def api_chat_stream(request: ChatRequest, http_request: Request):
             change_session = None
             change_result = None
             with chat_lock:
-                change_session = begin_change_session()
+                change_session = begin_change_session(remote_peer_id)
 
                 def finish_current_change_review():
                     review = finish_change_session(change_session)
@@ -4526,9 +4818,19 @@ def api_chat_stream(request: ChatRequest, http_request: Request):
                         if not target_chat_id:
                             return False
 
-                        usage = _build_context_payload()
-                        used = max(0, int(usage.get("used") or 0))
-                        capacity = max(0, int(usage.get("capacity") or 0))
+                        try:
+                            exact_usage = desktop_app.agent.get_exact_context_usage()
+                            used = max(0, int(exact_usage.get("used"))) if isinstance(exact_usage, dict) else None
+                        except Exception:
+                            used = None
+                        capacity = max(0, int(_extract_context_capacity() or 0))
+                        if used is None:
+                            if force:
+                                bridge.push(
+                                    "context_compaction_error",
+                                    message="Модель сообщила о переполнении контекста, но точный подсчёт сейчас недоступен.",
+                                )
+                            return False
                         threshold = _auto_compaction_threshold(
                             capacity,
                             getattr(desktop_app.agent, "max_tokens", 8192),
@@ -4543,11 +4845,21 @@ def api_chat_stream(request: ChatRequest, http_request: Request):
                             )
                             return False
                         compaction_attempts += 1
-                        bridge.push("context_compaction_start", used=used, capacity=capacity)
-                        result = _compact_chat_context(
+                        bridge.push(
+                            "context_compaction_start",
+                            used=used,
+                            capacity=capacity,
+                            phase="algorithm",
+                            mode="cascade",
+                        )
+                        result = _cascade_compact_active_context(
                             target_chat_id,
-                            keep_last_n=AUTO_COMPACTION_KEEP_MESSAGES,
-                            max_summary_tokens=2048,
+                            used,
+                            phase_callback=lambda phase, details: bridge.push(
+                                "context_compaction_phase",
+                                phase=phase,
+                                **details,
+                            ),
                         )
                         if not result.get("ok"):
                             reason = str(result.get("reason") or "Не удалось создать краткое резюме")
@@ -4570,7 +4882,11 @@ def api_chat_stream(request: ChatRequest, http_request: Request):
                             exact=bool(compacted_usage.get("exact")),
                             source=compacted_usage.get("source", "local_estimate"),
                             previous_used=used,
+                            compaction_ratio=result.get("compaction_ratio"),
                             kept_messages=result.get("kept_messages", 0),
+                            mode="cascade",
+                            briefed=bool(result.get("briefed")),
+                            brief_warning=result.get("brief_warning"),
                         )
                         if compacted_threshold and compacted_used >= compacted_threshold:
                             bridge.push(
@@ -4592,7 +4908,7 @@ def api_chat_stream(request: ChatRequest, http_request: Request):
                                 tool_response = requests.post(
                                     f"{remote_connection_info['host']}/api/remote/tools/execute",
                                     headers={"X-API-Token": remote_connection_info["token"]},
-                                    json={"name": tool_name, "arguments": arguments},
+                                    json={"name": tool_name, "arguments": arguments, "change_turn_id": change_session.id},
                                     timeout=(8, 300),
                                 )
                                 tool_payload = tool_response.json()
@@ -4602,9 +4918,13 @@ def api_chat_stream(request: ChatRequest, http_request: Request):
                                 return ToolResult(False, None, tool_payload.get("detail", "Удалённое устройство отклонило действие"))
                             result_payload = tool_payload.get("result", {})
                             changes_payload = tool_payload.get("changes", {})
+                            remote_session_id = changes_payload.get("id")
+                            remote_change_files[:] = [
+                                file for file in remote_change_files if file["remote_session_id"] != remote_session_id
+                            ]
                             for changed_file in changes_payload.get("files", []) or []:
                                 remote_file = dict(changed_file)
-                                remote_file["remote_session_id"] = changes_payload.get("id")
+                                remote_file["remote_session_id"] = remote_session_id
                                 remote_change_files.append(remote_file)
                             return ToolResult(
                                 bool(result_payload.get("success")),
@@ -4644,13 +4964,16 @@ def api_chat_stream(request: ChatRequest, http_request: Request):
                             if not fallback_content:
                                 fallback_content = (bridge.last_thinking or "").strip()
                             if fallback_content:
-                                bridge.push("final", content=fallback_content, content_clean=fallback_content, iterations=0)
+                                change_result = finish_current_change_review()
+                                bridge.push("final", content=fallback_content, content_clean=fallback_content, iterations=0, changes=change_result)
                             # Harmless llama.cpp fallback after tool use: do not surface as a user-facing error.
                         else:
                             bridge.push("error", message=error_message)
                     finally:
+                        unfinished_review = None
                         if change_session is not None and change_result is None:
                             change_result = finish_current_change_review()
+                            unfinished_review = change_result
                         with active_stream_lock:
                             if active_stream_bridge is bridge:
                                 active_stream_bridge = None
@@ -4671,7 +4994,7 @@ def api_chat_stream(request: ChatRequest, http_request: Request):
                         # Очищаем оставшиеся события инструментов при завершении сессии
                         bridge.tool_events.clear()
                         bridge._tool_call_ids.clear()
-                        bridge.push("done")
+                        bridge.push("done", changes=unfinished_review)
 
         thread = threading.Thread(target=worker, daemon=True)
         thread.start()
@@ -4686,28 +5009,22 @@ def api_chat_stream(request: ChatRequest, http_request: Request):
 
 
 @app.get("/api/changes/{session_id}")
-def api_get_changes(session_id: str):
-    from jarvis_tools.change_tracking import _lock, _sessions
-    with _lock:
-        session = _sessions.get(session_id)
-        if not session:
-            raise HTTPException(status_code=404, detail="Сводка изменений не найдена")
-        files = []
-        for path, entry in session["files"].items():
-            before = entry["before"].decode("utf-8", errors="replace").splitlines(keepends=True)
-            after_bytes = entry.get("after", b"")
-            after = after_bytes.decode("utf-8", errors="replace").splitlines(keepends=True)
-            import difflib
-            files.append({"path": path, "diff": "".join(difflib.unified_diff(before, after, fromfile="До", tofile="После", n=3)), "created": not entry["existed"]})
-    return {"id": session_id, "files": files}
+def api_get_changes(session_id: str, http_request: Request):
+    review = get_change_review(session_id, getattr(http_request.state, "remote_peer_id", None))
+    if review is None:
+        raise HTTPException(status_code=404, detail="Доступны изменения последнего цикла")
+    return review
 
 
 @app.post("/api/changes/rollback")
-def api_rollback_change(request: RollbackChangeRequest):
-    ok, message = rollback_change(request.session_id, request.path)
-    if not ok:
+def api_rollback_change(request: RollbackChangeRequest, http_request: Request):
+    with chat_lock:
+        file, message = apply_file_change(
+            request.session_id, request.path, request.action, getattr(http_request.state, "remote_peer_id", None)
+        )
+    if file is None:
         raise HTTPException(status_code=409, detail=message)
-    return {"ok": True, "message": message}
+    return {"ok": True, "message": message, "file": file}
 
 
 @app.post("/api/log_frontend_perf")

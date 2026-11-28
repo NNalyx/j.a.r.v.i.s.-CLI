@@ -1,5 +1,6 @@
 """File-system and code-editing tools."""
 import getpass
+import ast
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -15,7 +16,7 @@ from .utils import (
     _read_text_file_lines,
     _strip_read_code_line_numbers,
 )
-from .change_tracking import capture_before_write
+from .change_tracking import track_file_write
 
 
 def search_text_in_file(path: str, query: Any, threshold: float = 0.6,
@@ -34,7 +35,7 @@ def search_text_in_file(path: str, query: Any, threshold: float = 0.6,
             return ToolResult(False, None, "Missing required argument: query")
 
         threshold = max(0.0, min(float(threshold), 1.0))
-        max_results = max(1, min(int(max_results), 100))
+        max_results = max(1, min(int(max_results), 50))
 
         lines, encoding = _read_text_file_lines(path)
         if lines is None:
@@ -114,8 +115,7 @@ def write_file(path: str, content: str) -> ToolResult:
                                   f"Permission denied: {dir_path}. Avoid non-ASCII characters in paths. Your user is: {_user}. Use '{_home}' as base path.")
             except Exception as e:
                 return ToolResult(False, None, f"Directory creation error: {str(e)}")
-        capture_before_write(path)
-        with open(path, "w", encoding="utf-8") as f:
+        with track_file_write(path), open(path, "w", encoding="utf-8") as f:
             f.write(content)
         return ToolResult(True, {"path": path, "bytes_written": len(content)})
     except PermissionError:
@@ -148,7 +148,7 @@ def list_directory(path: Optional[str] = None) -> ToolResult:
     except Exception as e:
         return ToolResult(False, None, f"Error: {str(e)}")
 
-def read_code(path: str, start_line: int = 1, end_line: Optional[int] = None,
+def read_code(path: str, start_line: Optional[int] = None, end_line: Optional[int] = None,
               max_lines: int = 200, symbols: Optional[List[str]] = None) -> ToolResult:
     """Умное чтение кода — читает файл построчно или только нужные символы.
 
@@ -165,7 +165,7 @@ def read_code(path: str, start_line: int = 1, end_line: Optional[int] = None,
     try:
         # Приведение типов: модель иногда передаёт строки вместо int
         try:
-            start_line = int(start_line) if start_line is not None else 1
+            start_line = int(start_line) if start_line is not None else None
             max_lines = int(max_lines) if max_lines is not None else 200
             end_line = int(end_line) if end_line is not None else None
         except (TypeError, ValueError) as e:
@@ -194,8 +194,39 @@ def read_code(path: str, start_line: int = 1, end_line: Optional[int] = None,
             width = len(str(end_idx))
             parts = []
             for idx in range(start_idx, end_idx):
-                parts.append(f"{idx + 1:{width}d}| {lines[idx]}")
+                parts.append(f"L{idx + 1}: {lines[idx]}")
             return "".join(parts)
+
+        if not symbols and start_line is None and end_line is None:
+            if total_lines <= 350:
+                start_line, end_line = 1, total_lines
+            elif os.path.splitext(path)[1].lower() in {".py", ".pyw"}:
+                try:
+                    tree = ast.parse("".join(lines))
+                    outline = []
+                    for node in tree.body:
+                        if isinstance(node, (ast.Import, ast.ImportFrom)):
+                            outline.append(f"L{node.lineno}-L{getattr(node, 'end_lineno', node.lineno)}: {lines[node.lineno - 1].strip()}")
+                        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                            kind = "class" if isinstance(node, ast.ClassDef) else "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
+                            outline.append(f"{kind} {node.name} (L{node.lineno}-L{getattr(node, 'end_lineno', node.lineno)})")
+                            if isinstance(node, ast.ClassDef):
+                                for child in node.body:
+                                    if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                                        child_kind = "async def" if isinstance(child, ast.AsyncFunctionDef) else "def"
+                                        outline.append(f"  {child_kind} {child.name} (L{child.lineno}-L{getattr(child, 'end_lineno', child.lineno)})")
+                    return ToolResult(True, {"path": path, "total_lines": total_lines, "content": "\n".join(outline) or "(no top-level definitions)", "mode": "python_outline"})
+                except SyntaxError as exc:
+                    return ToolResult(True, {"path": path, "total_lines": total_lines, "content": f"Python outline unavailable (syntax error at line {exc.lineno}); use start_line/end_line to inspect.", "mode": "python_outline_error"})
+            else:
+                head_end = min(120, total_lines)
+                tail_start = max(head_end, total_lines - 80)
+                content = _with_line_numbers(0, head_end)
+                omitted = tail_start - head_end
+                if omitted > 0:
+                    content += f"[... {omitted} lines omitted ...]\n"
+                content += _with_line_numbers(tail_start, total_lines)
+                return ToolResult(True, {"path": path, "total_lines": total_lines, "lines_read": head_end + total_lines - tail_start, "content": content, "mode": "head_tail"})
 
         # Режим поиска символов
         if symbols:
@@ -256,8 +287,9 @@ def read_code(path: str, start_line: int = 1, end_line: Optional[int] = None,
             })
 
         # Построчное чтение
-        start = max(0, start_line - 1)
-        end = min(total_lines, start + max_lines) if end_line is None else min(total_lines, end_line)
+        start = max(0, (start_line or 1) - 1)
+        requested_end = start + max_lines if end_line is None else max(start + 1, end_line)
+        end = min(total_lines, requested_end, start + 400)
         actual_lines = end - start
 
         content = _with_line_numbers(start, end)
@@ -653,8 +685,7 @@ def edit_code(path: str, line: Optional[int] = None, new_code: str = "", mode: s
                               f"Unknown mode: {mode}. Available: replace, insert_before, insert_after, delete")
 
         # Записываем обратно
-        capture_before_write(path)
-        with open(path, "w", encoding=used_encoding) as f:
+        with track_file_write(path), open(path, "w", encoding=used_encoding) as f:
             f.writelines(lines)
 
         relocation_note = " (авто-найдено по expected_old_code)" if relocated else ""
@@ -774,6 +805,7 @@ def grep_code(pattern: str, path: str = ".", ignore_case: bool = True,
     """
     try:
         import re as re_mod
+        max_results = max(1, min(int(max_results or 50), 50))
 
         # Проверяем, это файл или директория
         if os.path.isfile(path):

@@ -82,6 +82,7 @@ class QwenAgent:
         self._active_stream_response = None
         self._stream_response_lock = threading.Lock()
         self.last_generation_timings: Optional[Dict[str, Any]] = None
+        self.last_finish_reason: Optional[str] = None
         # Generation hyperparameters loaded from the active preset.
         self.max_tokens = int(max_tokens) if max_tokens and int(max_tokens) > 0 else 8192
         self.context_size = int(context_size) if context_size and int(context_size) > 0 else 32768
@@ -315,7 +316,15 @@ class QwenAgent:
 
 ## Input prefixes
 - `!STT` = voice input, may have transcription errors. Infer intent.
-- `!PH` = phone/Telegram. Keep answers short, no tables or ASCII art.
+- `!PH` = phone/Telegram session — see "Phone mode" below. Keep answers short, no tables or ASCII art.
+
+## Phone mode (`!PH`)
+Messages prefixed `!PH` arrive from the owner's phone via Telegram while Jarvis runs on this Mac:
+- Treat every phone message as a full command to Jarvis with ALL local tools available: run shell commands, open/quit apps, edit and test code in projects, check servers/processes, search the web — DO the work first, then report briefly. Never answer "I can't do that from my phone" or give instructions instead of acting; you are on the Mac even when asked over the phone.
+- Answer personal/project questions from memory: use the retrieved memories already in context and `manage_memory` for anything not shown (saved facts, preferences, past tasks). Say plainly if nothing is remembered rather than guessing.
+- Voice text may be garbled by Telegram transcription — infer intent like `!STT`.
+- Reply format for chat on a small screen: plain text only; no tables, ASCII art, or code blocks longer than 3 lines (send file paths instead of pasting files). Summarize what was done in 1–2 short sentences after tools finish.
+- For long output the owner asked to keep, write it to a file and give the path, or send via `telegram_send_message`.
 
 ## Platform awareness
 - Platform: {platform_name}. User: {windows_username}.
@@ -480,8 +489,12 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
         return f"Current working directory: {self.working_directory}\nUse it as the default cwd for run_cmd and run_background_task unless the user specifies otherwise."
 
     def _build_augmented_system_prompt(self) -> str:
-        """Системный промпт + актуальный runtime-контекст (план, cwd, фоновые задачи)."""
-        parts = [self.system_prompt]
+        """Return the stable system prompt; per-turn data belongs at the prompt tail."""
+        return self.system_prompt
+
+    def _build_turn_runtime_context(self) -> str:
+        """Build volatile context for the current user turn without invalidating the cached prefix."""
+        parts = []
         runtime = []
         if not self.remote_execution_context:
             cwd_ctx = self._cwd_context()
@@ -497,7 +510,6 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
         if self.remote_execution_context:
             runtime.append(self.remote_execution_context)
         if runtime:
-            parts.append("## Runtime context")
             parts.extend(runtime)
         if self.current_memory_context:
             parts.append(
@@ -726,10 +738,10 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
         """Сбросить историю чата"""
         self.current_memory_query = ""
         self.current_memory_context = ""
-        self.messages = [{"role": "system", "content": self._build_augmented_system_prompt()}]
         self.last_active_file_path = None
         self.active_plan = None
         self.working_directory = None
+        self.messages = [{"role": "system", "content": self._build_augmented_system_prompt()}]
         self._invalidate_context_usage()
 
     def refresh_system_prompt(self):
@@ -741,9 +753,9 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
         if self.current_memory_query:
             self.current_memory_context = MemoryManager.get_context_for_prompt(self.current_memory_query)
 
-        # Обновляем системное сообщение в истории если оно есть
+        # Keep the system prefix byte-stable so llama-server can reuse the slot KV cache.
         if self.messages and self.messages[0]["role"] == "system":
-            self.messages[0]["content"] = self._build_augmented_system_prompt()
+            self.messages[0]["content"] = self.system_prompt
 
     @staticmethod
     def _safe_int(value: Any) -> Optional[int]:
@@ -903,23 +915,27 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
 
         prompt_n = self._safe_int(timings.get("prompt_n"))
         cache_n = self._safe_int(timings.get("cache_n"))
-        predicted_n = self._safe_int(timings.get("predicted_n"))
-
-        if prompt_n is None and cache_n is None and predicted_n is None:
+        if prompt_n is None:
             return None
 
-        # prompt_n is the prompt size for the current request. cache_n is a
-        # server-side accounting detail and predicted_n belongs to generation,
-        # so adding them would overstate the context used by the next prompt.
-        total = max(prompt_n if prompt_n is not None else (cache_n or 0), 0)
+        # Both llama-server and Strata time only the newly read prompt tokens.
+        total = max(prompt_n, 0) + max(cache_n or 0, 0)
         self.last_exact_context_tokens = total
         self.last_exact_context_source = "server_timings"
         self.last_exact_context_fingerprint = self._context_history_fingerprint()
         return total
 
-    def _context_history_fingerprint(self) -> str:
+    def _context_history_fingerprint(self, messages=None, tools=None) -> str:
         try:
-            return json.dumps(self._build_server_safe_messages(), ensure_ascii=False, sort_keys=True)
+            if tools is None:
+                tools = [] if self._is_mlx_like_backend() else self.get_active_tools_definition()
+            return json.dumps({
+                "backend": self.backend,
+                "base_url": self.base_url,
+                "reasoning_effort": self.reasoning_effort,
+                "messages": self._build_server_safe_messages() if messages is None else messages,
+                "tools": tools,
+            }, ensure_ascii=False, sort_keys=True)
         except Exception:
             return repr(getattr(self, "messages", []))
 
@@ -939,34 +955,116 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
             return ""
         return f"\n\n---\n⚡ ~{speed_f:.1f} tok/s"
 
+    def _count_edge0_context(self, messages: List[Dict[str, Any]], tools: List[Dict[str, Any]]) -> Optional[int]:
+        # Strata exposes its real prompt tokenizer through Anthropic's counting
+        # endpoint. Convert the Chat Completions history without running the model.
+        payload: Dict[str, Any] = {"model": "edge0_145b", "messages": []}
+        if self.reasoning_effort:
+            payload["output_config"] = {"effort": self.reasoning_effort}
+        if tools:
+            payload["tools"] = [
+                {"name": fn["name"], "description": fn.get("description", ""),
+                 "input_schema": fn.get("parameters", {})}
+                for fn in (tool.get("function", tool) for tool in tools)
+            ]
+
+        # Chat Completions pairs parallel results by call ID before templating.
+        messages = list(messages)
+        first = 1
+        while first < len(messages):
+            if messages[first]["role"] != "tool" or messages[first - 1]["role"] != "assistant":
+                first += 1
+                continue
+            end = first + 1
+            while end < len(messages) and messages[end]["role"] == "tool":
+                end += 1
+            call_ids = [call.get("id") for call in messages[first - 1].get("tool_calls", [])]
+            results = {result.get("tool_call_id"): result for result in messages[first:end]}
+            if len(call_ids) == len(results) == end - first and all(call_ids) and set(call_ids) == results.keys():
+                messages[first:end] = [results[call_id] for call_id in call_ids]
+            first = end
+
+        for index, message in enumerate(messages):
+            role = message["role"]
+            content = message.get("content")
+            if isinstance(content, list):
+                # Edge0's active text backend does not accept image input.
+                if any(part.get("type") not in ("text", "input_text", None) for part in content):
+                    return None
+                content = "".join(part.get("text", "") for part in content)
+            content = content or ""
+            if role in ("system", "developer"):
+                if index == 0:
+                    payload["system"] = content
+                    continue
+                role = "user"  # Strata renders system messages after the first as user turns.
+            if role == "tool":
+                content = [{"type": "tool_result", "tool_use_id": message.get("tool_call_id", ""),
+                            "content": content}]
+                role = "user"
+            elif message.get("tool_calls"):
+                blocks = [{"type": "text", "text": content}] if content else []
+                for call in message["tool_calls"]:
+                    function = call["function"]
+                    arguments = json.loads(function["arguments"])
+                    blocks.append({
+                        "type": "tool_use",
+                        "id": call.get("id") or "",
+                        "name": function["name"],
+                        "input": arguments if isinstance(arguments, dict) else {"arguments": function["arguments"]},
+                    })
+                content = blocks
+            payload["messages"].append({"role": role, "content": content})
+
+        # A fresh chat has no user turn yet. Count its fixed prompt overhead
+        # with an empty user turn so the template has a valid render target.
+        if not any(msg["role"] == "user" and isinstance(msg["content"], str) for msg in payload["messages"]):
+            payload["messages"].append({"role": "user", "content": ""})
+
+        response = requests.post(f"{self.base_url}/v1/messages/count_tokens", json=payload, timeout=4)
+        response.raise_for_status()
+        count = self._safe_int(response.json().get("input_tokens"))
+        return count if count is not None and count >= 0 else None
+
     def get_exact_context_usage(self) -> Optional[Dict[str, Any]]:
         """
-        Попытаться получить честный размер текущего контекста через llama-server.
-        Приоритет:
-        1. apply-template + tokenize по текущей истории
-        2. точные timings последнего ответа сервера
+        Посчитать токены текущей истории через активный движок.
+        Если подсчёт недоступен, использовать статистику того же запроса.
         """
-        fingerprint = self._context_history_fingerprint()
+        messages = self._build_server_safe_messages()
+        tools = [] if self._is_mlx_like_backend() else self.get_active_tools_definition()
+        fingerprint = self._context_history_fingerprint(messages, tools)
         cached = self._safe_int(self.last_exact_context_tokens)
         if (
             cached is not None
             and cached >= 0
             and self.last_exact_context_fingerprint == fingerprint
+            and self.last_exact_context_source != "server_timings"
         ):
             return {
                 "used": cached,
                 "source": self.last_exact_context_source or "server_timings",
             }
 
+        if self.backend == "edge0-strata":
+            try:
+                token_count = self._count_edge0_context(messages, tools)
+            except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError):
+                token_count = None
+            if token_count is not None:
+                self.last_exact_context_tokens = token_count
+                self.last_exact_context_source = "edge0_count_tokens"
+                self.last_exact_context_fingerprint = fingerprint
+                return {"used": token_count, "source": "edge0_count_tokens"}
+
         template_payload: Dict[str, Any] = {
-            "messages": self._build_server_safe_messages(),
+            "messages": messages,
             "add_generation_prompt": True,
         }
 
-        template_variants = [
-            {**template_payload, "tools": self.get_active_tools_definition()},
-            template_payload,
-        ]
+        template_variants = [] if self.backend == "edge0-strata" else [template_payload]
+        if template_variants and tools:
+            template_variants.insert(0, {**template_payload, "tools": tools})
 
         for payload in template_variants:
             try:
@@ -1193,6 +1291,30 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
         чтобы OpenAI-совместимый сервер не падал на истории с промежуточными ответами.
         """
         source_messages = messages if messages is not None else self.messages
+        # Compact old tool results once in memory. The durable UI/session log is
+        # stored separately; a stable rewrite avoids invalidating KV cache again.
+        if messages is None:
+            user_indexes = [i for i, message in enumerate(source_messages) if message.get("role") == "user"]
+            protected_start = user_indexes[-4] if len(user_indexes) >= 4 else 0
+            tool_meta: Dict[str, tuple[str, str]] = {}
+            for message in source_messages:
+                if message.get("role") != "assistant":
+                    continue
+                for call in message.get("tool_calls") or []:
+                    function = call.get("function") if isinstance(call, dict) else {}
+                    if isinstance(function, dict):
+                        tool_meta[str(call.get("id") or "")] = (
+                            str(function.get("name") or "tool"),
+                            str(function.get("arguments") or "{}")[:240],
+                        )
+            for index, message in enumerate(source_messages):
+                if index >= protected_start or message.get("role") != "tool":
+                    continue
+                content = message.get("content")
+                if isinstance(content, str) and len(content) > 1500:
+                    name, args = tool_meta.get(str(message.get("tool_call_id") or ""), (str(message.get("name") or "tool"), "{}"))
+                    message["content"] = f"[Earlier output of {name}({args}) cleared; re-read if needed]"
+        source_messages = [dict(message) for message in source_messages]
         safe_messages: List[Dict[str, Any]] = []
         valid_tool_call_ids: set[str] = set()
 
@@ -1335,6 +1457,44 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
         return mime_types.get(ext, 'image/jpeg')
 
     @staticmethod
+    def _sanitize_tool_text(text: str, tool_name: str, command: str = "") -> str:
+        """Reduce noisy tool output before it enters the model context."""
+        lines = str(text or "").splitlines()
+        collapsed: List[str] = []
+        index = 0
+        while index < len(lines):
+            end = index + 1
+            while end < len(lines) and lines[end] == lines[index]:
+                end += 1
+            collapsed.append(lines[index] if end - index == 1 else f"{lines[index]} (repeated {end - index} times)")
+            index = end
+        lines = collapsed
+        search_command = tool_name in {"grep_code", "search_text_in_file"}
+        if tool_name == "run_cmd":
+            search_command = bool(re.search(r"(?:^|[|;&\s])(?:grep|rg|find)(?:\s|$)", str(command or "")))
+        if search_command:
+            lines = lines[:50]
+        if len(lines) > 120:
+            omitted = len(lines) - 90
+            lines = lines[:25] + [f"[... {omitted} lines omitted ...]"] + lines[-65:]
+        return "\n".join(lines)
+
+    @staticmethod
+    def _looks_like_incomplete_final(text: str, finish_reason: Optional[str]) -> bool:
+        if str(finish_reason or "").lower() in {"length", "max_tokens", "token_limit"}:
+            return True
+        value = str(text or "").rstrip()
+        if not value:
+            return False
+        if value.count("```") % 2:
+            return True
+        if value[-1:] in {":", "：", "—", "–", ",", ";"}:
+            return True
+        if value[-1:] in {"(", "[", "{"}:
+            return True
+        return False
+
+    @staticmethod
     def _format_tool_result_for_model(tool_name: str, result: ToolResult) -> str:
         """Преобразовать результат инструмента в строку для модели.
 
@@ -1351,6 +1511,20 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
         if not result.success and result.data is None and result.error:
             payload["data"] = {"error": result.error}
 
+        data = payload.get("data")
+        if isinstance(data, str):
+            payload["data"] = QwenAgent._sanitize_tool_text(data, tool_name)
+        elif isinstance(data, dict):
+            data = dict(data)
+            command = data.get("command", "")
+            for key, value in data.items():
+                if isinstance(value, str) and key.lower() in {"content", "stdout", "stderr", "preview", "formatted", "text", "matches"}:
+                    data[key] = QwenAgent._sanitize_tool_text(value, tool_name, command=command)
+            if tool_name in {"grep_code", "search_text_in_file"}:
+                for key in ("matches", "results"):
+                    if isinstance(data.get(key), list):
+                        data[key] = data[key][:50]
+            payload["data"] = data
         data_part = _json.dumps(payload.get("data"), ensure_ascii=False, default=str)
 
         if result.success:
@@ -1873,6 +2047,7 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
         waiting_spinner_active = AnimationManager.is_running()
         latest_timings: Optional[Dict[str, Any]] = None
         latest_usage: Optional[Dict[str, Any]] = None
+        finish_reason: Optional[str] = None
         # Буфер для фильтрации XML tool_call разметки из streaming content.
         streaming_content_buffer = ""
 
@@ -1901,6 +2076,7 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
         line_iterator = response.iter_lines(chunk_size=chunk_size)
         chunk_index = 0
         first_data_time: Optional[float] = None
+        UI.print_generation_step()
         try:
             while True:
                 if stop_event is not None and stop_event.is_set():
@@ -1960,6 +2136,8 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
                     latest_usage = event.get("usage")
 
                 choice = (event.get("choices") or [{}])[0]
+                if choice.get("finish_reason") is not None:
+                    finish_reason = str(choice.get("finish_reason"))
                 delta = choice.get("delta") or {}
 
                 if slot_progress_stop_event is not None and (delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning") or delta.get("tool_calls")):
@@ -2095,6 +2273,12 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
             if safe_tail:
                 UI.update_streaming_response(assistant_state, safe_tail)
 
+        tokens = (latest_usage or {}).get("completion_tokens")
+        if not isinstance(tokens, int) or tokens <= 0:
+            tokens = (latest_timings or {}).get("predicted_n")
+        if isinstance(tokens, int) and tokens > 0:
+            UI.print_generation_step(tokens)
+
         return {
             "content": UI.finish_streaming_response(assistant_state).strip() if assistant_state else "",
             "reasoning_content": "".join(thinking_buffer).strip(),
@@ -2107,6 +2291,7 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
             ],
             "timings": latest_timings,
             "usage": latest_usage,
+            "finish_reason": finish_reason,
         }
 
     @staticmethod
@@ -2281,6 +2466,13 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
                     chunk_size=STREAM_CHUNK_SIZE,
                     request_start=request_start,
                 )
+                self.last_finish_reason = parsed.get("finish_reason")
+                self._perf_log("generation_finished", {
+                    "finish_reason": self.last_finish_reason,
+                    "has_content": bool(parsed.get("content")),
+                    "has_reasoning": bool(parsed.get("reasoning_content")),
+                    "has_tool_calls": bool(parsed.get("tool_calls")),
+                })
                 stream_metrics["end"] = time.time()
                 timings = self._build_fallback_timings(
                     parsed.get("content", ""),
@@ -2299,7 +2491,15 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
 
             data = response.json()
             stream_metrics["end"] = time.time()
-            message = data.get("choices", [{}])[0].get("message", {})
+            choice = data.get("choices", [{}])[0]
+            self.last_finish_reason = choice.get("finish_reason")
+            message = choice.get("message", {})
+            self._perf_log("generation_finished", {
+                "finish_reason": self.last_finish_reason,
+                "has_content": bool(message.get("content")),
+                "has_reasoning": bool(message.get("reasoning_content") or message.get("reasoning")),
+                "has_tool_calls": bool(message.get("tool_calls")),
+            })
             timings = self._build_fallback_timings(
                 message.get("content", ""),
                 stream_metrics,
@@ -2483,7 +2683,7 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
         # tools may have started or stopped a process or moved the plan forward.
         self.current_memory_query = content or ""
         self.current_memory_context = MemoryManager.get_context_for_prompt(self.current_memory_query)
-        self.messages[0]["content"] = self._build_augmented_system_prompt()
+        turn_runtime_context = self._build_turn_runtime_context()
 
         # Формируем контент
         user_content = []
@@ -2509,8 +2709,16 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
 
         # Добавляем в историю
         if len(user_content) == 1 and "text" in user_content[0]:
-            self.messages.append({"role": "user", "content": content})
+            stored_content = content or ""
+            if turn_runtime_context:
+                stored_content += "\n\n## Jarvis runtime context (reference only)\n" + turn_runtime_context
+            self.messages.append({"role": "user", "content": stored_content})
         else:
+            if turn_runtime_context:
+                user_content.append({
+                    "type": "text",
+                    "text": "## Jarvis runtime context (reference only)\n" + turn_runtime_context,
+                })
             self.messages.append({"role": "user", "content": user_content})
 
         # Сохраняем и передаём модели полную историю чата. Если она превысит
@@ -2526,6 +2734,10 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
         last_visible_content = ""
         stored_reasoning = ""
         stopped_by_user = False
+        reasoning_recovery_attempts = 0
+        recovery_messages: Optional[List[Dict[str, Any]]] = None
+        incomplete_final_recovery_attempts = 0
+        recovered_final_prefix = ""
 
         while self.max_iterations <= 0 or iteration < self.max_iterations:
             if self.stop_requested():
@@ -2548,7 +2760,7 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
 
             # Параметры запроса (гиперпараметры берутся из активного пресета)
             payload = {
-                "messages": self._build_server_safe_messages(),
+                "messages": recovery_messages or self._build_server_safe_messages(),
                 "max_tokens": self.max_tokens,
                 "temperature": self.temperature,
                 "top_p": self.top_p,
@@ -2561,6 +2773,7 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
                 "tools": self.get_active_tools_definition(),
                 "tool_choice": "auto"
             }
+            recovery_messages = None
             if self.top_k is not None:
                 payload["top_k"] = self.top_k
             if stream:
@@ -2582,6 +2795,16 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
                     allow_native_tool_retry=True,
                     stop_event=self._stop_requested
                 )
+                request_timings = self.last_generation_timings or {}
+                self._perf_log("request_timing", {
+                    "prompt_n": request_timings.get("prompt_n"),
+                    "cache_n": request_timings.get("cache_n"),
+                    "prompt_ms": request_timings.get("prompt_ms"),
+                    "prompt_per_second": request_timings.get("prompt_per_second"),
+                    "predicted_n": request_timings.get("predicted_n"),
+                    "predicted_per_second": request_timings.get("predicted_per_second"),
+                    "finish_reason": self.last_finish_reason,
+                })
                 stored_reasoning = self._strip_xml_tool_calls(
                     self._strip_thinking_tags(reasoning_content or "")
                 ).strip()
@@ -2866,10 +3089,67 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
                 final_content = self._strip_xml_tool_calls(
                     self._strip_thinking_tags(assistant_content.strip())
                 ) if assistant_content else ""
-                if not final_content and reasoning_content:
-                    # Модель написала ответ в мыслях, а не в финальном ответе
-                    final_content = self._strip_xml_tool_calls(
-                        self._strip_thinking_tags(reasoning_content.strip())
+                if (
+                    final_content
+                    and incomplete_final_recovery_attempts < 2
+                    and self._looks_like_incomplete_final(final_content, self.last_finish_reason)
+                ):
+                    incomplete_final_recovery_attempts += 1
+                    recovered_final_prefix += final_content
+                    recovery_messages = list(payload.get("messages") or [])
+                    recovery_messages.extend([
+                        {"role": "assistant", "content": final_content},
+                        {
+                            "role": "user",
+                            "content": (
+                                "Твой предыдущий финальный ответ оборвался на незавершённой фразе. "
+                                "Продолжи именно с этого места, не повторяя уже написанное. "
+                                "Не вызывай инструменты для этого запроса. Доведи ответ до законченного вида."
+                            ),
+                        },
+                    ])
+                    self._perf_log("incomplete_final_recovery", {
+                        "attempt": incomplete_final_recovery_attempts,
+                        "finish_reason": self.last_finish_reason,
+                        "partial_chars": len(final_content),
+                        "partial_tail": final_content[-120:],
+                    })
+                    continue
+                if recovered_final_prefix:
+                    separator = "" if recovered_final_prefix.endswith((" ", "\n", "—", "-")) or final_content[:1] in ".,;:!?)]}" else " "
+                    final_content = recovered_final_prefix + separator + final_content
+                if not final_content and stored_reasoning and reasoning_recovery_attempts < 2:
+                    # Some reasoning models end a turn after emitting only the
+                    # private reasoning channel. Never expose it as the answer;
+                    # ask the model to continue from the same request/tool state.
+                    reasoning_recovery_attempts += 1
+                    recovery_messages = list(payload.get("messages") or [])
+                    recovery_messages.extend([
+                        {
+                            "role": "assistant",
+                            "content": assistant_content or None,
+                            "reasoning_content": stored_reasoning,
+                        },
+                        {
+                            "role": "user",
+                            "content": (
+                                "Продолжай выполнение исходного запроса с текущего места. "
+                                "Если для работы нужен инструмент, вызови его обычным способом. "
+                                "Не выдавай внутренние рассуждения; когда закончишь, напиши "
+                                "пользователю обычный финальный ответ."
+                            ),
+                        },
+                    ])
+                    self._perf_log("reasoning_only_recovery", {
+                        "attempt": reasoning_recovery_attempts,
+                        "previous_finish_reason": self.last_finish_reason,
+                        "reasoning_chars": len(stored_reasoning),
+                    })
+                    continue
+                if not final_content and stored_reasoning:
+                    final_content = (
+                        "Модель дважды завершила ход, не сформировав финальный ответ. "
+                        "Продолжи запрос, чтобы Jarvis повторил попытку с сохранённым контекстом."
                     )
 
                 # Защита от стагнации: несколько итераций подряд без нового видимого текста

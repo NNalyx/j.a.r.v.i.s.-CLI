@@ -127,71 +127,262 @@ const voskDownloadStatus = document.getElementById("vosk-download-status");
 const contextIndicator = document.getElementById("context-indicator");
 const contextIndicatorText = document.getElementById("context-indicator-text");
 const chatLog = document.getElementById("chat-log");
+const changesDrawer = document.getElementById("changes-drawer");
+const changesBackdrop = document.getElementById("changes-backdrop");
+const changesClose = document.getElementById("changes-close-btn");
+const changesFileList = document.getElementById("changes-file-list");
+const changesDiff = document.getElementById("changes-diff");
+const changesSummary = document.getElementById("changes-summary");
+const changesPath = document.getElementById("changes-path");
+const changesState = document.getElementById("changes-state");
+const changesStatus = document.getElementById("changes-status");
+const changesAction = document.getElementById("changes-rollback-btn");
+const parsedChanges = new WeakMap();
 let activeChangeReview = null;
-let selectedChangeIndex = 0;
 
-function showChangeReview(changes) {
-  if (!changes?.files?.length) return;
-  activeChangeReview = changes;
-  selectedChangeIndex = 0;
-  const drawer = document.getElementById("changes-drawer");
-  const backdrop = document.getElementById("changes-backdrop");
-  drawer?.classList.remove("hidden");
-  backdrop?.classList.remove("hidden");
-  drawer?.setAttribute("aria-hidden", "false");
-  renderChangeReview();
+function parseChangeDiff(file) {
+  const cached = parsedChanges.get(file);
+  if (cached && cached.source === file.diff) return cached;
+
+  const parsed = {source: file.diff, rows: [], added: 0, removed: 0};
+  let before = 0;
+  let after = 0;
+  let inHunk = false;
+  const lines = (file.diff || "").split(/\r?\n/);
+  if (lines.at(-1) === "") lines.pop();
+  for (const line of lines) {
+    const hunk = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+    if (hunk) {
+      before = Number(hunk[1]);
+      after = Number(hunk[2]);
+      inHunk = true;
+      parsed.rows.push({kind:"hunk", text:line});
+    } else if (inHunk && line.startsWith("+")) {
+      parsed.added += 1;
+      parsed.rows.push({kind:"added", after:after++, text:line.slice(1), sign:"+"});
+    } else if (inHunk && line.startsWith("-")) {
+      parsed.removed += 1;
+      parsed.rows.push({kind:"removed", before:before++, text:line.slice(1), sign:"−"});
+    } else if (inHunk && line.startsWith(" ")) {
+      parsed.rows.push({kind:"context", before:before++, after:after++, text:line.slice(1)});
+    } else if (line.startsWith("\\ No newline")) {
+      parsed.rows.push({kind:"note", text:"Нет перевода строки в конце файла"});
+    } else if (!line.startsWith("--- ") && !line.startsWith("+++ ")) {
+      parsed.rows.push({kind:"note", text:line});
+    }
+  }
+  parsedChanges.set(file, parsed);
+  return parsed;
 }
 
-function renderChangeReview() {
-  if (!activeChangeReview) return;
-  const list = document.getElementById("changes-file-list");
-  const diff = document.getElementById("changes-diff");
-  const status = document.getElementById("changes-status");
-  const rollback = document.getElementById("changes-rollback-btn");
-  list.replaceChildren();
-  activeChangeReview.files.forEach((file, index) => {
+function changeFileName(file) {
+  return String(file.path || "").split(/[\\/]/).pop() || "Файл";
+}
+
+function changeCounts(added, removed) {
+  const stats = document.createElement("span");
+  stats.className = "change-counts";
+  if (!added && !removed) return stats;
+  for (const [kind, sign, number] of [["added", "+", added], ["removed", "−", removed]]) {
+    if (!number) continue;
+    const count = document.createElement("span");
+    count.className = "change-" + kind;
+    count.textContent = sign + number;
+    stats.append(count);
+  }
+  return stats;
+}
+
+function renderChangeDiff(file) {
+  const {rows} = parseChangeDiff(file);
+  if (!rows.length) {
+    changesDiff.classList.add("is-empty");
+    changesDiff.textContent = file.binary ? "Изменения двоичного файла" : "Текстовых изменений нет";
+    return;
+  }
+
+  changesDiff.classList.remove("is-empty");
+  const fragment = document.createDocumentFragment();
+  for (const {kind, before, after, text, sign} of rows) {
+    const line = document.createElement("div");
+    line.className = "diff-line is-" + kind;
+    if (kind === "hunk" || kind === "note") {
+      line.textContent = text;
+    } else {
+      for (const number of [before, after]) {
+        const gutter = document.createElement("span");
+        gutter.className = "diff-gutter";
+        gutter.setAttribute("aria-hidden", "true");
+        gutter.textContent = number ?? "";
+        line.append(gutter);
+      }
+      const marker = document.createElement("span");
+      marker.className = "diff-sign";
+      marker.textContent = sign || " ";
+      const code = document.createElement("code");
+      code.textContent = text;
+      line.append(marker, code);
+    }
+    fragment.append(line);
+  }
+  changesDiff.replaceChildren(fragment);
+  changesDiff.scrollTop = 0;
+  changesDiff.scrollLeft = 0;
+}
+
+function renderChangeReview(entry, showDiff = false) {
+  const {review, selected, pending, availability} = entry;
+  const file = review.files[selected];
+  const focusIndex = document.activeElement?.dataset.changeFileIndex;
+  changesFileList.replaceChildren();
+  review.files.forEach((item, index) => {
     const button = document.createElement("button");
+    const name = document.createElement("span");
+    name.className = "change-file-name";
+    name.textContent = changeFileName(item);
     button.type = "button";
-    button.className = `changes-file${index === selectedChangeIndex ? " active" : ""}`;
-    button.textContent = file.path.split(/[\\/]/).pop() + (file.created ? " · новый" : "");
-    button.title = file.path;
-    button.addEventListener("click", () => { selectedChangeIndex = index; renderChangeReview(); });
-    list.appendChild(button);
+    button.className = "changes-file";
+    button.title = item.path;
+    button.dataset.changeFileIndex = index;
+    if (index === selected) button.setAttribute("aria-current", "true");
+    const stats = parseChangeDiff(item);
+    button.append(name, changeCounts(stats.added, stats.removed));
+    if (item.state === "rolled_back") button.classList.add("is-rolled-back");
+    button.addEventListener("click", () => {
+      entry.selected = index;
+      entry.message = "";
+      renderChangeReview(entry, true);
+    });
+    changesFileList.append(button);
+    if (String(index) === focusIndex) button.focus({preventScroll:true});
   });
-  const file = activeChangeReview.files[selectedChangeIndex];
-  diff.textContent = file?.diff || "Изменений не найдено";
-  status.textContent = file?.path || "";
-  rollback.disabled = !file || file.rollback_available === false;
+
+  if (showDiff) {
+    changesPath.textContent = file.path;
+    changesPath.title = file.path;
+    renderChangeDiff(file);
+  }
+  const rolledBack = file.state === "rolled_back";
+  changesDrawer.classList.toggle("is-rolled-back", rolledBack);
+  changesState.textContent = rolledBack ? "Отменено" : file.created ? "Создан" : file.deleted ? "Удалён" : "Изменён";
+  changesAction.textContent = pending ? "Применяю…" : rolledBack ? "Вернуть правку" : "Откатить файл";
+  changesAction.classList.toggle("is-restore", rolledBack);
+  changesAction.disabled = pending || availability[selected] !== "available";
+  changesStatus.textContent = entry.message || {
+    checking:"Проверяю доступность отката…",
+    archived:"Сохранённый предпросмотр. Откат доступен для последнего цикла.",
+    unavailable:"Снимок недоступен или файл изменился между действиями.",
+  }[availability[selected]] || "";
+}
+
+async function syncChangeAvailability(entry) {
+  const {review} = entry;
+  const requests = new Map();
+  const results = await Promise.all(review.files.map(async (file) => {
+    const sessionId = file.remote_session_id || review.id;
+    const remote = Boolean(review.remote_model || file.remote_session_id);
+    const reviewId = file.remote_session_id ? review.id : review.local_review_id;
+    const url = (remote ? "/api/remote/changes/" : "/api/changes/") + encodeURIComponent(sessionId)
+      + (reviewId ? "?review_id=" + encodeURIComponent(reviewId) : "");
+    if (!requests.has(url)) {
+      requests.set(url, fetch(url).then(async (response) => ({
+        status: response.status, data: response.ok ? await response.json() : null,
+      })).catch(() => ({status:0, data:null})));
+    }
+    const {status, data} = await requests.get(url);
+    const liveFile = data?.files?.find((item) => item.path === file.path);
+    if (liveFile) {
+      Object.assign(file, liveFile);
+      return liveFile.rollback_available ? "available" : "unavailable";
+    }
+    return status === 404 ? "archived" : "unavailable";
+  }));
+  entry.availability = results;
+  if (activeChangeReview === entry) renderChangeReview(entry, true);
+}
+
+function showChangeReview(article, review, index, opener) {
+  const entry = {article, review, selected:index, opener, pending:false, message:"", availability:review.files.map(() => "checking")};
+  activeChangeReview = entry;
+  changesSummary.textContent = changeFileTotal(review.files.length);
+  changesDrawer.inert = false;
+  changesDrawer.setAttribute("aria-hidden", "false");
+  changesDrawer.classList.add("is-open");
+  changesBackdrop.classList.add("is-open");
+  renderChangeReview(entry, true);
+  changesClose.focus();
+  syncChangeAvailability(entry);
 }
 
 function closeChangeReview() {
-  document.getElementById("changes-drawer")?.classList.add("hidden");
-  document.getElementById("changes-backdrop")?.classList.add("hidden");
-  document.getElementById("changes-drawer")?.setAttribute("aria-hidden", "true");
+  if (!activeChangeReview) return;
+  const {article, opener, selected} = activeChangeReview;
+  activeChangeReview = null;
+  changesDrawer.inert = true;
+  changesDrawer.setAttribute("aria-hidden", "true");
+  changesDrawer.classList.remove("is-open");
+  changesBackdrop.classList.remove("is-open");
+  const destination = opener.isConnected ? opener
+    : article.querySelector('[data-preview-index="' + selected + '"]') || article.querySelector(".view-changes-action");
+  destination?.focus();
 }
 
-document.getElementById("changes-close-btn")?.addEventListener("click", closeChangeReview);
-document.getElementById("changes-backdrop")?.addEventListener("click", closeChangeReview);
-document.getElementById("changes-rollback-btn")?.addEventListener("click", async () => {
-  const file = activeChangeReview?.files?.[selectedChangeIndex];
-  if (!file || !activeChangeReview?.id) return;
-  const button = document.getElementById("changes-rollback-btn");
-  const status = document.getElementById("changes-status");
-  button.disabled = true;
+changesClose.addEventListener("click", closeChangeReview);
+changesBackdrop.addEventListener("click", closeChangeReview);
+changesDrawer.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    event.stopPropagation();
+    closeChangeReview();
+  }
+  if (event.key === "Tab") {
+    const elements = Array.from(changesDrawer.querySelectorAll("button:not(:disabled), [tabindex='0']"));
+    const first = elements[0];
+    const last = elements.at(-1);
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last?.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first?.focus();
+    }
+  }
+});
+changesAction.addEventListener("click", async () => {
+  const entry = activeChangeReview;
+  const {article, review, selected, availability} = entry || {};
+  if (!entry || entry.pending || availability[selected] !== "available") return;
+
+  const file = review.files[selected];
+  const remote = Boolean(review.remote_model || file.remote_session_id);
+  const action = file.state === "rolled_back" ? "restore" : "rollback";
+  entry.pending = true;
+  entry.message = "";
+  renderChangeReview(entry);
   try {
-    const isRemoteFile = Boolean(file.remote_session_id);
-    const response = await fetch(isRemoteFile ? "/api/remote/changes/rollback" : "/api/changes/rollback", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ session_id: file.remote_session_id || activeChangeReview.id, path: file.path }) });
+    const response = await fetch(remote ? "/api/remote/changes/rollback" : "/api/changes/rollback", {
+      method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({
+        action,
+        path:file.path,
+        session_id:file.remote_session_id || review.id,
+        review_id:file.remote_session_id ? review.id : review.local_review_id || undefined,
+      }),
+    });
     const data = await response.json();
-    if (!response.ok) throw new Error(data.detail || "Не удалось откатить файл");
-    file.rollback_available = false;
-    file.diff = `${file.path}\n\nИзменения отменены.`;
-    status.textContent = data.message || "Изменение отменено";
-    renderChangeReview();
-    status.textContent = data.message || "Изменение отменено";
+    if (!response.ok) throw new Error(data.detail || "Не удалось изменить файл");
+    Object.assign(file, data.file);
+    entry.message = data.message;
+    renderChangeReviewButton(article, review);
+    if (article.isConnected) await persistCurrentChatState({immediate:true});
   } catch (error) {
-    status.textContent = error.message;
+    entry.message = error.message;
   } finally {
-    button.disabled = false;
+    entry.pending = false;
+    if (activeChangeReview === entry) {
+      renderChangeReview(entry);
+      if (entry.selected === selected) changesAction.focus({preventScroll:true});
+    }
   }
 });
 const template = document.getElementById("message-template");
@@ -211,6 +402,13 @@ const settingsToggleBtn = document.getElementById("settings-toggle-btn");
 const settingsCloseBtn = document.getElementById("settings-close-btn");
 const settingsDrawer = document.getElementById("settings-drawer");
 const settingsBackdrop = document.getElementById("settings-backdrop");
+const compactionModeSelect = document.getElementById("compaction-mode-select");
+const compactionSettingsStatus = document.getElementById("compaction-settings-status");
+
+const googleApiKeyInput = document.getElementById("google-api-key-input");
+const webSearchStatusEl = document.getElementById("web-search-status");
+const webSearchSaveBtn = document.getElementById("web-search-save-btn");
+const webSearchClearBtn = document.getElementById("web-search-clear-btn");
 
 const nativeTitlebar = document.getElementById("native-titlebar");
 if (nativeTitlebar) {
@@ -415,7 +613,7 @@ function setSendButtonMode(mode) {
         <span class="send-btn-stop-square"></span>
       </span>
     `
-    : `<span class="send-btn-arrow" aria-hidden="true">➜</span>`;
+    : `<svg class="send-btn-arrow" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg>`;
 }
 
 function setGeneratingState(nextState, estimatedTokens = 0) {
@@ -555,12 +753,15 @@ async function requestStopGeneration() {
 
   stopRequestInFlight = true;
   setLiveStatus("Останавливаю ответ...", true);
+  const activity = Array.from(thinkingStates.values()).find((state) => state.mode !== "done");
+  if (activity) updateThinkingToggle(activity);
 
   try {
     const useRemoteModel = clientModeWithoutModel && executionTargetSelect?.value === "remote";
     await fetch(useRemoteModel ? "/api/remote/chat/stop" : "/api/chat/stop", { method: "POST" });
   } catch (error) {
     stopRequestInFlight = false;
+    if (activity) updateThinkingToggle(activity);
     addMessage("system", `Не удалось остановить ответ: ${error.message}`);
     setLiveStatus("Ошибка остановки", false);
   }
@@ -1338,11 +1539,13 @@ function formatContextTitle(data) {
   const format = (value) => new Intl.NumberFormat("ru-RU").format(value);
   const source = String(data.source || "");
   const accuracy = !data.exact
-    ? "Приблизительная оценка: токенизатор модели сейчас недоступен"
-    : source.startsWith("server_apply_template")
+    ? "Активная модель пока не вернула точный подсчёт токенов"
+    : source.startsWith("server_apply_template") || source === "edge0_count_tokens"
       ? "Точный подсчёт по шаблону и токенизатору активной модели"
       : "Фактический размер промпта по данным активной модели";
-  return `${accuracy}. Занято: ${format(used)} из ${format(capacity)} токенов. Свободно: ${format(free)}.`;
+  return data.exact
+    ? `${accuracy}. Занято: ${format(used)} из ${format(capacity)} токенов. Свободно: ${format(free)}.`
+    : `${accuracy}.`;
 }
 
 function updateContextIndicator(data) {
@@ -1356,9 +1559,15 @@ function updateContextIndicator(data) {
   const percent = Math.max(0, Math.min((used / capacity) * 100, 100));
 
   contextIndicator.style.setProperty("--context-fill", `${percent}%`);
-  contextIndicatorText.textContent = `${Math.round(percent)}%`;
+  contextIndicatorText.textContent = data.exact ? `${Math.round(percent)}%` : "ctx";
   contextIndicator.classList.toggle("is-estimated", !data.exact);
-  contextIndicator.title = formatContextTitle({ used, capacity, free, exact: Boolean(data.exact) });
+  contextIndicator.title = formatContextTitle({
+    used,
+    capacity,
+    free,
+    exact: Boolean(data.exact),
+    source: data.source,
+  });
   contextIndicator.setAttribute("aria-label", contextIndicator.title);
 }
 
@@ -1367,6 +1576,7 @@ function setLiveStatus(text, busy = false) {
   liveStatusText.textContent = text;
   liveStatus.classList.toggle("is-busy", busy);
   liveStatus.classList.toggle("is-idle", !busy);
+  document.body.classList.toggle("is-agent-busy", !!busy);
 }
 
 function stopLiveStatusTimer() {
@@ -1402,43 +1612,12 @@ function startLiveStatusTimer(text, busy = true) {
   liveStatusTimerId = window.setInterval(render, 1000);
 }
 
-function getTimeBasedGreetingOptions() {
-  const hour = new Date().getHours();
-
-  if (hour < 6 || hour >= 19) {
-    return [
-      "Доброго вечера, Сэр.",
-      "Тихий вечер, Сэр. Jarvis на связи.",
-      "Вечер в порядке, Сэр. Можем начинать.",
-    ];
-  }
-
-  if (hour < 14) {
-    return [
-      "Доброе утро, Сэр.",
-      "С добрым утром, Сэр. Jarvis готов.",
-      "Утро началось, Сэр. Чем займемся?",
-    ];
-  }
-
-  return [
-    "Добрый день, Сэр.",
-    "Хорошего дня, Сэр. Jarvis к вашим услугам.",
-    "День в разгаре, Сэр. Готов помочь.",
-  ];
-}
-
 function createEmptyChatState() {
-  const greetingOptions = getTimeBasedGreetingOptions();
-  const greeting =
-    greetingOptions[Math.floor(Math.random() * greetingOptions.length)] ||
-    "Добрый день, Сэр.";
-
   const node = document.createElement("div");
   node.className = "chat-empty-state";
   node.innerHTML = `
-    <div class="chat-empty-brand">Jarvis</div>
-    <div class="chat-empty-greeting">${greeting}</div>
+    <div class="jarvis-mark chat-empty-mark" aria-hidden="true"></div>
+    <h2 class="chat-empty-brand">Что будем делать?</h2>
   `;
   return node;
 }
@@ -1583,6 +1762,7 @@ function renderChatList() {
         class="chat-list-item ${chat.id === currentChatId ? "active" : ""}"
         data-chat-id="${chat.id}"
         aria-label="Открыть чат ${escapeHtml(chat.title || "Новый чат")}"
+        title="${escapeHtml(getChatDisplayTitle(chat))} · ${escapeHtml(formatRelativeChatTime(chat.last_message_at || chat.updated_at))}"
       >
         <span class="chat-list-title">
           <span class="chat-list-text">${escapeHtml((chat.title || "").trim() || summarizeChatPreview(chat.preview))}</span>
@@ -1708,6 +1888,8 @@ function serializeThinkingState(state) {
     startedAt: Number(state?.startedAt || Date.now()),
     mode: String(state?.mode || "done"),
     activityLabel: String(state?.activityLabel || ""),
+    stepTokens: Number(state?.stepTokens || 0),
+    stepTokensExact: Boolean(state?.stepTokensExact),
     lastEventKind: String(state?.lastEventKind || "thinking"),
   };
 }
@@ -1835,7 +2017,6 @@ function restoreThinkingMessage(snapshot) {
   }
 
   Object.assign(state, {
-    expanded: Boolean(snapshot.expanded),
     buffer: String(snapshot.buffer || ""),
     timeline: Array.isArray(snapshot.timeline) ? cloneSerializable(snapshot.timeline, []) : [],
     activeThoughtId: snapshot.activeThoughtId || null,
@@ -1843,29 +2024,63 @@ function restoreThinkingMessage(snapshot) {
     toolCount: Number(snapshot.toolCount || 0),
     thoughtCount: Number(snapshot.thoughtCount || 0),
     startedAt: Number(snapshot.startedAt || Date.now()),
-    mode: String(snapshot.mode || "done"),
+    mode: "done",
     activityLabel: String(snapshot.activityLabel || ""),
+    stepTokens: Number(snapshot.stepTokens || 0),
+    stepTokensExact: Boolean(snapshot.stepTokensExact),
     lastEventKind: String(snapshot.lastEventKind || "thinking"),
   });
 
-  node.article.dataset.thinkingStateId = node.thinkingStateId;
-  state.expanded = true;
-  node.thinkingContent.classList.remove("collapsed");
   updateThinkingToggle(state);
-  renderThinkingTimeline(state);
+}
+
+function changeFileTotal(count) {
+  const last = count % 10;
+  const teens = count % 100 >= 11 && count % 100 <= 14;
+  const unit = !teens && last === 1 ? "файл" : !teens && last >= 2 && last <= 4 ? "файла" : "файлов";
+  return count + " " + unit;
 }
 
 function renderChangeReviewButton(article, review) {
   if (!article || !review?.files?.length) return;
   article.dataset.changeReview = JSON.stringify(review);
-  const existingBtn = article.querySelector(".view-changes-action");
-  if (existingBtn) existingBtn.remove();
-  const btn = document.createElement("button");
-  btn.type = "button";
-  btn.className = "view-changes-action";
-  btn.textContent = `Посмотреть изменения · ${review.files.length}`;
-  btn.addEventListener("click", () => showChangeReview(review));
-  article.appendChild(btn);
+  const existing = article.querySelector(".change-review-card");
+  const card = document.createElement("section");
+  card.className = "change-review-card";
+  card.setAttribute("aria-label", "Изменения файлов");
+  const header = document.createElement("button");
+  header.type = "button";
+  header.className = "view-changes-action";
+  header.setAttribute("aria-haspopup", "dialog");
+  header.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10z M13 3v7h7 M8 16h3m3 0h3m-1.5-1.5v3"/></svg><strong>Изменения файлов</strong>';
+  const total = document.createElement("span");
+  total.className = "change-review-total";
+  total.textContent = changeFileTotal(review.files.length) + " ›";
+  header.append(total);
+  header.addEventListener("click", () => showChangeReview(article, review, 0, header));
+  card.append(header);
+  review.files.slice(0, 4).forEach((file, index) => {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "change-review-row";
+    row.dataset.previewIndex = index;
+    row.title = file.path;
+    row.setAttribute("aria-haspopup", "dialog");
+    const name = document.createElement("span");
+    name.className = "change-file-name";
+    name.textContent = changeFileName(file);
+    const stats = parseChangeDiff(file);
+    const meta = file.state === "rolled_back" ? document.createElement("span") : changeCounts(stats.added, stats.removed);
+    if (file.state === "rolled_back") {
+      meta.className = "change-card-state";
+      meta.textContent = "Отменено";
+    }
+    row.append(name, meta);
+    row.addEventListener("click", () => showChangeReview(article, review, index, row));
+    card.append(row);
+  });
+  if (existing) existing.replaceWith(card);
+  else article.append(card);
 }
 
 function restoreChatUiState(messages = []) {
@@ -1895,18 +2110,47 @@ async function openChat(chatId) {
     await persistCurrentChatState({ immediate: true });
   }
 
-  const response = await fetch(`/api/chats/${encodeURIComponent(chatId)}`);
-  const data = await response.json();
-  if (!response.ok || !data.ok) {
-    throw new Error(data.detail || "Не удалось открыть чат");
+  // Skeleton loader: показываем только если история грузится дольше ~160мс,
+  // чтобы не мигать при мгновенных локальных ответах.
+  const skeletonHost = chatLog;
+  if (skeletonHost) {
+    var _skTimer = setTimeout(() => {
+      skeletonHost.setAttribute("aria-busy", "true");
+      skeletonHost.insertAdjacentHTML(
+        "beforeend",
+        '<div class="chat-skeleton" role="status" aria-label="Загрузка истории">' +
+          '<div class="skeleton-row"><span class="skeleton-line w-60"></span><span class="skeleton-line w-92 h-lg"></span><span class="skeleton-line w-75"></span></div>' +
+          '<div class="chat-skeleton is-user"><div class="skeleton-row"><span class="skeleton-line w-40"></span><span class="skeleton-line w-68 h-lg"></span></div></div>' +
+        '</div>'
+      );
+    }, 160);
   }
 
-  currentChatId = chatId;
-  openChatMenuId = null;
-  restoreChatUiState(data.chat?.ui_messages || []);
-  upsertChatSummary(data.chat);
-  updateHeroChatTitle();
-  renderChatList();
+  try {
+    const response = await fetch(`/api/chats/${encodeURIComponent(chatId)}`);
+    const data = await response.json();
+    if (!response.ok || !data.ok) {
+      throw new Error(data.detail || "Не удалось открыть чат");
+    }
+
+    currentChatId = chatId;
+    openChatMenuId = null;
+    restoreChatUiState(data.chat?.ui_messages || []);
+    upsertChatSummary(data.chat);
+    updateHeroChatTitle();
+    renderChatList();
+  } finally {
+    if (skeletonHost) {
+      clearTimeout(_skTimer);
+      skeletonHost.removeAttribute("aria-busy");
+      // При успехе restoreChatUiState() полностью перерисовывает лог.
+      // Если история не загрузилась — убираем осиротевший скелетон сами.
+      if (skeletonHost.querySelector(".chat-skeleton")) {
+        skeletonHost.querySelectorAll(".chat-skeleton").forEach((n) => n.remove());
+      }
+    }
+  }
+
   await refreshContext();
 }
 
@@ -1938,19 +2182,21 @@ async function summarizeChat(chatId) {
   }
 
   const current = chatsCache.find((chat) => chat.id === chatId);
-  const ok = window.confirm(
-    `Сжать контекст чата "${current?.title || "Новый чат"}"? Вся переписка будет сведена к краткому резюме, последнее сообщение останется полностью.`
+  const choice = window.prompt(
+    `Сжать контекст чата "${current?.title || "Новый чат"}"? Выберите режим:\n1 — Smart, без модели\n2 — Классическое сжатие активной моделью`,
+    "1"
   );
-  if (!ok) {
+  if (choice == null || !["1", "2", "smart", "llm"].includes(choice.trim().toLowerCase())) {
     return;
   }
+  const mode = ["2", "llm"].includes(choice.trim().toLowerCase()) ? "llm" : "smart";
 
-  setLiveStatus("Сжимаю контекст через активную модель...", true);
+  setLiveStatus(mode === "llm" ? "Сжимаю контекст через активную модель..." : "Компактно сжимаю историю...", true);
   try {
     const response = await fetch(`/api/chats/${encodeURIComponent(chatId)}/summarize`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ keep_last_n: 1, max_summary_tokens: 2048 }),
+      body: JSON.stringify({ keep_last_n: 4, max_summary_tokens: 2048, mode }),
     });
     const data = await response.json();
     if (!response.ok || !data.ok) {
@@ -1965,6 +2211,36 @@ async function summarizeChat(chatId) {
   } catch (error) {
     setLiveStatus(`Ошибка сжатия контекста: ${error.message}`, false);
   }
+}
+
+async function loadCompactionSettings() {
+  if (!compactionModeSelect) return;
+  try {
+    const response = await fetch("/api/settings/compaction");
+    const data = await response.json();
+    if (!response.ok || !data.ok) throw new Error(data.detail || "Не удалось загрузить настройку");
+    compactionModeSelect.value = data.mode === "llm" ? "llm" : "smart";
+  } catch (error) {
+    if (compactionSettingsStatus) compactionSettingsStatus.textContent = error.message;
+  }
+}
+
+if (compactionModeSelect) {
+  compactionModeSelect.addEventListener("change", async () => {
+    if (compactionSettingsStatus) compactionSettingsStatus.textContent = "Сохраняю…";
+    try {
+      const response = await fetch("/api/settings/compaction", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: compactionModeSelect.value }),
+      });
+      const data = await response.json();
+      if (!response.ok || !data.ok) throw new Error(data.detail || "Не удалось сохранить режим");
+      if (compactionSettingsStatus) compactionSettingsStatus.textContent = "Сохранено";
+    } catch (error) {
+      if (compactionSettingsStatus) compactionSettingsStatus.textContent = error.message;
+    }
+  });
+  loadCompactionSettings();
 }
 
 async function deleteChat(chatId) {
@@ -2027,23 +2303,9 @@ async function createNewChat() {
 }
 
 const thinkingStates = new Map();
-const MODEL_ACTIVITY_IDLE_MS = 900;
-
-function formatElapsedSeconds(startedAt) {
-  if (!startedAt) {
-    return "0s";
-  }
-  const elapsedSeconds = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
-  return `${elapsedSeconds}s`;
-}
-
-window.setInterval(() => {
-  for (const state of thinkingStates.values()) {
-    if (state && state.mode !== "done") {
-      updateThinkingToggle(state);
-    }
-  }
-}, 1000);
+const thoughtSummaryInterval = 360;
+const tokenCountFormat = new Intl.NumberFormat("ru-RU");
+const streamEncoder = new TextEncoder();
 
 function appendMessageImages(node, images = []) {
   const validImages = getValidImageSources(images);
@@ -2238,51 +2500,36 @@ function createMessage(role, body = "", options = {}) {
 
   if (role === "thinking") {
     bodyNode.innerHTML = '';
-    const toggle = document.createElement('div');
+    const stateId = `thinking-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const toggle = document.createElement('button');
+    toggle.type = "button";
     toggle.className = 'thinking-toggle';
+    toggle.setAttribute("aria-controls", `${stateId}-details`);
     toggle.innerHTML = `
-      <span class="thinking-mode-indicator" aria-hidden="true"></span>
       <span class="thinking-activity-icon" aria-hidden="true"></span>
-      <span class="thinking-toggle-copy">
-        <span class="toggle-text">Думаю</span>
-        <span class="thinking-activity-text">Модель анализирует запрос…</span>
-      </span>
-      <span class="timeline-count"></span>
+      <span class="thinking-activity-text">Обрабатываю контекст</span>
+      <span class="timeline-count" hidden></span>
+      <svg class="thinking-chevron" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg>
     `;
 
+    const details = document.createElement('div');
+    details.id = `${stateId}-details`;
+    details.className = 'thinking-content';
     const content = document.createElement('div');
-    content.className = 'thinking-content';
-    const stateId = `thinking-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    content.className = 'thinking-content-inner';
+    details.appendChild(content);
+    bodyNode.append(toggle, details);
 
-    bodyNode.appendChild(toggle);
-    bodyNode.appendChild(content);
-
-    toggle.setAttribute("role", "button");
-    toggle.setAttribute("tabindex", "0");
-    const toggleThinking = () => {
+    toggle.addEventListener("click", () => {
       const state = thinkingStates.get(stateId);
-      if (!state) return;
+      if (!state?.timeline.length) return;
       state.expanded = !state.expanded;
-      content.classList.toggle("collapsed", !state.expanded);
+      if (state.expanded) renderThinkingTimeline(state);
       updateThinkingToggle(state);
-      if (state.expanded) {
-        renderThinkingTimeline(state);
-      }
-    };
-    toggle.addEventListener("click", toggleThinking);
-    toggle.addEventListener("mousedown", (event) => {
-      // Не даём браузеру начать выделение заголовка вместо раскрытия блока.
-      event.preventDefault();
-    });
-    toggle.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" || event.key === " ") {
-        event.preventDefault();
-        toggleThinking();
-      }
     });
 
     thinkingStates.set(stateId, {
-      expanded: true,
+      expanded: false,
       buffer: body || "",
       timeline: [],
       activeThoughtId: null,
@@ -2290,10 +2537,13 @@ function createMessage(role, body = "", options = {}) {
       toolCount: 0,
       thoughtCount: 0,
       startedAt: Date.now(),
-      mode: "thinking",
-      activityLabel: "Модель анализирует запрос…",
+      mode: "prefill",
+      activityLabel: "Обрабатываю контекст",
       lastEventKind: "thinking",
-      idleTimer: null,
+      stepTokens: 0,
+      stepTokensExact: false,
+      expandedRows: new Set(),
+      detailsNode: details,
       contentNode: content,
       toggleNode: toggle
     });
@@ -2304,7 +2554,7 @@ function createMessage(role, body = "", options = {}) {
     article.dataset.thinkingStateId = stateId;
     syncEmptyChatState();
     scrollToBottomIfFollowing();
-    return { article, bodyNode, roleNode, thinkingStateId: stateId, thinkingContent: content };
+    return { article, bodyNode, roleNode, thinkingStateId: stateId };
   }
 
   setMessageBody(bodyNode, body, options);
@@ -3136,219 +3386,70 @@ function renderRichText(text) {
   return html || "<p></p>";
 }
 
-function animateNewTokens(node) {
-  if (!node) {
-    return;
-  }
+const streamRevealTime = 285;
+const streamBlocks = new WeakMap();
 
-  const excludedSelector = "code, pre, table, .math-inline, .math-block, .math-display";
-  const collectWalker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT, {
-    acceptNode(textNode) {
-      const parent = textNode.parentElement;
-      if (!parent || parent.closest(excludedSelector)) {
-        return NodeFilter.FILTER_REJECT;
-      }
-      if (!textNode.nodeValue || !textNode.nodeValue.trim()) {
-        return NodeFilter.FILTER_REJECT;
-      }
-      return NodeFilter.FILTER_ACCEPT;
+function revealStreamWords(block, previousBirths, now) {
+  const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      return /\S/.test(node.nodeValue) && !node.parentElement.closest("code, pre, table, .math-inline, .math-block, .math-display")
+        ? NodeFilter.FILTER_ACCEPT
+        : NodeFilter.FILTER_REJECT;
     }
   });
-
   const textNodes = [];
-  let currentNode = collectWalker.nextNode();
-  while (currentNode) {
-    textNodes.push(currentNode);
-    currentNode = collectWalker.nextNode();
-  }
+  while (walker.nextNode()) textNodes.push(walker.currentNode);
+  const births = [];
+  let newWords = 0;
 
-  let totalTokens = 0;
-  for (const textNode of textNodes) {
-    const pieces = String(textNode.nodeValue || "").match(/\S+|\s+/g) || [];
-    for (const piece of pieces) {
-      if (piece.trim()) {
-        totalTokens += 1;
-      }
-    }
-  }
-
-  const fadeWindow = 4;
-  const fadeStepMs = 80;
-
-  let tokenIndex = 0;
-  for (const textNode of textNodes) {
-    const parent = textNode.parentNode;
-    if (!parent) {
-      continue;
-    }
-
-    const pieces = String(textNode.nodeValue || "").match(/\S+|\s+/g);
-    if (!pieces) {
-      continue;
-    }
-
+  for (const node of textNodes) {
     const fragment = document.createDocumentFragment();
-    for (const piece of pieces) {
+    for (const piece of node.nodeValue.match(/\s+|\S+/g) || []) {
       if (!piece.trim()) {
-        fragment.appendChild(document.createTextNode(piece));
+        fragment.append(piece);
         continue;
       }
 
-      const span = document.createElement("span");
-      span.textContent = piece;
-      const distanceFromEnd = totalTokens - tokenIndex - 1;
-      if (distanceFromEnd >= 0 && distanceFromEnd < fadeWindow) {
-        span.className = "stream-token";
-        span.style.animationDelay = `${-distanceFromEnd * fadeStepMs}ms`;
-      } else {
-        span.className = "stream-token-static";
-      }
-      fragment.appendChild(span);
-      tokenIndex += 1;
-    }
-
-    parent.replaceChild(fragment, textNode);
-  }
-}
-
-const STREAM_TOKEN_FADE_MS = 320;
-
-function readTokenBirths(node) {
-  if (!node?.dataset?.tokenBirths) {
-    return [];
-  }
-
-  try {
-    const parsed = JSON.parse(node.dataset.tokenBirths);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
-
-function animateStreamingTokens(node, previousBirths = []) {
-  if (!node) {
-    return;
-  }
-
-  const excludedSelector = "code, pre, table, .math-inline, .math-block, .math-display";
-  const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT, {
-    acceptNode(textNode) {
-      const parent = textNode.parentElement;
-      if (!parent || parent.closest(excludedSelector)) {
-        return NodeFilter.FILTER_REJECT;
-      }
-      if (!textNode.nodeValue || !textNode.nodeValue.trim()) {
-        return NodeFilter.FILTER_REJECT;
-      }
-      return NodeFilter.FILTER_ACCEPT;
-    }
-  });
-
-  const textNodes = [];
-  let currentNode = walker.nextNode();
-  while (currentNode) {
-    textNodes.push(currentNode);
-    currentNode = walker.nextNode();
-  }
-
-  const now = performance.now();
-  const nextBirths = [];
-  let tokenIndex = 0;
-
-  for (const textNode of textNodes) {
-    const parent = textNode.parentNode;
-    if (!parent) {
-      continue;
-    }
-
-    const pieces = String(textNode.nodeValue || "").match(/\S+|\s+/g);
-    if (!pieces) {
-      continue;
-    }
-
-    const fragment = document.createDocumentFragment();
-    for (const piece of pieces) {
-      if (!piece.trim()) {
-        fragment.appendChild(document.createTextNode(piece));
+      const birth = previousBirths[births.length] ?? now + Math.min(newWords++ * 16, 64);
+      births.push(birth);
+      if (now - birth >= streamRevealTime) {
+        fragment.append(piece);
         continue;
       }
-
-      const birth = Number.isFinite(previousBirths[tokenIndex])
-        ? previousBirths[tokenIndex]
-        : now;
-      nextBirths.push(birth);
-
-      const elapsed = Math.max(0, now - birth);
       const span = document.createElement("span");
+      span.className = "stream-token";
+      span.style.animationDelay = (birth - now) + "ms";
       span.textContent = piece;
-
-      if (elapsed < STREAM_TOKEN_FADE_MS) {
-        span.className = "stream-token";
-        span.style.animationDelay = `-${elapsed}ms`;
-      } else {
-        span.className = "stream-token-static";
-      }
-
-      fragment.appendChild(span);
-      tokenIndex += 1;
+      span.addEventListener("animationend", () => span.replaceWith(document.createTextNode(piece)), { once: true });
+      fragment.append(span);
     }
-
-    parent.replaceChild(fragment, textNode);
+    node.replaceWith(fragment);
   }
-
-  node.dataset.tokenBirths = JSON.stringify(nextBirths);
-}
-
-function getComparableBlockHtml(node) {
-  if (!node) {
-    return "";
-  }
-
-  const clone = node.cloneNode(true);
-  if (clone.querySelectorAll) {
-    for (const animatedToken of clone.querySelectorAll(".stream-token, .stream-token-static")) {
-      animatedToken.replaceWith(document.createTextNode(animatedToken.textContent || ""));
-    }
-  }
-
-  return clone.outerHTML || clone.textContent || "";
+  return births;
 }
 
 function patchStreamingRichText(node, text) {
-  const renderedHtml = renderRichText(text);
-  const temp = document.createElement("div");
-  temp.innerHTML = renderedHtml;
+  const rendered = document.createElement("div");
+  rendered.innerHTML = renderRichText(text);
+  const current = Array.from(node.children);
+  const incoming = Array.from(rendered.children);
+  const now = performance.now();
 
-  const currentBlocks = Array.from(node.children).filter(
-    (child) => !child.classList.contains("message-attachments")
-  );
-  const incomingBlocks = Array.from(temp.children);
-
-  let sharedPrefix = 0;
-  while (
-    sharedPrefix < currentBlocks.length &&
-    sharedPrefix < incomingBlocks.length &&
-    getComparableBlockHtml(currentBlocks[sharedPrefix]) === getComparableBlockHtml(incomingBlocks[sharedPrefix])
-  ) {
-    sharedPrefix += 1;
+  let prefix = 0;
+  while (prefix < current.length && prefix < incoming.length) {
+    const markup = streamBlocks.get(current[prefix])?.markup ?? current[prefix].outerHTML;
+    if (markup !== incoming[prefix].outerHTML) break;
+    prefix += 1;
   }
 
-  const previousBirths = sharedPrefix < currentBlocks.length
-    ? readTokenBirths(currentBlocks[sharedPrefix])
-    : [];
-
-  for (let index = currentBlocks.length - 1; index >= sharedPrefix; index -= 1) {
-    currentBlocks[index].remove();
-  }
-
-  for (let index = sharedPrefix; index < incomingBlocks.length; index += 1) {
-    node.appendChild(incomingBlocks[index].cloneNode(true));
-  }
-
-  const lastUpdatedBlock = node.lastElementChild;
-  if (lastUpdatedBlock && sharedPrefix < incomingBlocks.length) {
-    animateStreamingTokens(lastUpdatedBlock, previousBirths);
+  const births = streamBlocks.get(current[prefix])?.births || [];
+  for (const block of current.slice(prefix)) block.remove();
+  for (let index = prefix; index < incoming.length; index += 1) {
+    const block = incoming[index];
+    const markup = block.outerHTML;
+    const wordBirths = revealStreamWords(block, index === prefix ? births : [], now);
+    streamBlocks.set(block, { markup, births: wordBirths });
+    node.append(block);
   }
 }
 
@@ -3357,6 +3458,7 @@ function highlightCodeBlocks(root) {
     return;
   }
   root.querySelectorAll("pre.code-block code").forEach((block) => {
+    if (block.dataset.highlighted) return;
     try {
       hljs.highlightElement(block);
     } catch {
@@ -3372,9 +3474,6 @@ function setMessageBody(node, text, options = {}) {
   } else {
     node.innerHTML = renderRichText(text);
     appendMessageImages(node, options.images || []);
-    if (options.animate) {
-      animateNewTokens(node);
-    }
     highlightCodeBlocks(node);
   }
   node.dataset.renderedVisibleText = node.textContent || "";
@@ -3394,7 +3493,7 @@ function renderMessageSpeed(articleNode, timings) {
   }
   const el = document.createElement("div");
   el.className = "message-speed";
-  el.textContent = `⚡ ~${tps.toFixed(1)} tok/s`;
+  el.textContent = `${tps.toFixed(1)} ток./с`;
 
   const promptN = Number(timings.prompt_n) || 0;
   const promptMs = Number(timings.prompt_ms) || 0;
@@ -3419,7 +3518,7 @@ function renderMessageSpeed(articleNode, timings) {
 
 function setServerState(isOnline) {
   serverIsOnline = isOnline;
-  heroBadge.textContent = isOnline ? "online" : "offline";
+  heroBadge.textContent = isOnline ? "Модель готова" : "Модель выключена";
   heroBadge.classList.toggle("online", isOnline);
 }
 
@@ -3462,38 +3561,6 @@ function createTimelineId(prefix) {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function getThinkingEventCount(state) {
-  if (!state?.timeline?.length) {
-    return 0;
-  }
-  return state.timeline.filter((entry) => {
-    if (entry.type === "tool" || entry.type === "tool_streaming") {
-      return true;
-    }
-    if (entry.type === "thought") {
-      return Boolean(String(entry.content || "").trim());
-    }
-    return false;
-  }).length;
-}
-
-function finalizeActiveThoughtEntry(state) {
-  if (!state?.activeThoughtId) {
-    return;
-  }
-
-  const entry = state.timeline.find((item) => item.type === "thought" && item.id === state.activeThoughtId);
-  if (!entry) {
-    state.activeThoughtId = null;
-    return;
-  }
-
-  if (String(entry.content || "").trim()) {
-    entry.completed = true;
-  }
-  state.activeThoughtId = null;
-}
-
 const TOOL_ACTIVITY_META = {
   run_cmd: ["terminal", "Выполняю команду"], run_command: ["terminal", "Выполняю команду"],
   run_python: ["code", "Запускаю Python-код"], search_web: ["search", "Ищу в интернете"],
@@ -3507,6 +3574,77 @@ const TOOL_ACTIVITY_META = {
   type_text: ["keyboard", "Ввожу текст"], ask_user: ["chat", "Готовлю вопрос"],
   run_background_task: ["settings", "Запускаю фоновую задачу"]
 };
+
+const TOOL_SUBJECT_KEYS = {
+  read_code: ["path", "file_path"], list_file: ["path"], search_text_in_file: ["path"], check_syntax: ["path"],
+  edit_code: ["path"], write_file: ["path"], grep_code: ["pattern", "path"], glob_files: ["pattern"],
+  run_cmd: ["command"], execute_command: ["command"], run_shell: ["command"], shell_exec: ["command"],
+  read_url: ["url"], web_fetch: ["url"], fetch_url: ["url"], search_web: ["query"], web_search: ["query"], find_person: ["username", "query"], generate_image: ["prompt"], ask_user: ["question"], type_text: ["text"]
+};
+
+function parseMaybeJsonArgs(raw) {
+  if (raw == null || typeof raw === "object") return raw && typeof raw === "object" ? raw : {};
+  const str = String(raw).trim();
+  if (!str.startsWith("{")) return null;
+  try { return JSON.parse(str); } catch { return null; }
+}
+
+function clipSubject(value, maxLen) {
+  let text = String(value == null ? "" : value).replace(/\s+/g, " ").trim();
+  if (text.length > maxLen) text = `${text.slice(0, Math.max(12, maxLen - 3)).trimEnd()}…`;
+  return text;
+}
+
+function getToolSubject(toolName, argsOrJson) {
+  const name = String(toolName || "").toLowerCase();
+  const parsed = parseMaybeJsonArgs(argsOrJson);
+  const rawStr = typeof argsOrJson === "string" ? argsOrJson : "";
+  const keys = TOOL_SUBJECT_KEYS[name] || ["path", "file_path", "command", "query", "url", "entity", "text"];
+
+  const readValue = (key) => {
+    if (!parsed) return null;
+    const direct = parsed[key];
+    if (typeof direct === "string" && direct.trim()) return direct.trim();
+    for (const [k, v] of Object.entries(parsed)) {
+      if (v && typeof v === "object") {
+        const nested = parseMaybeJsonArgs(v);
+        if (!nested) continue;
+        const matchKey = Object.keys(nested).find((nk) => nk.toLowerCase() === key && typeof nested[nk] === "string" && String(nested[nk]).trim());
+        if (matchKey) return String(nested[matchKey]).trim();
+      }
+    }
+    return null;
+  };
+
+  for (const key of keys) {
+    let value = readValue(key);
+    if (!value && rawStr) {
+      const match = new RegExp(`"${key}"\\s*:\\s*"([^"]+)`).exec(rawStr);
+      if (match) { try { value = JSON.parse(`"${match[1]}"`); } catch { value = match[1]; } }
+    }
+    if (!value || !String(value).trim()) continue;
+
+    const isUrlKey = /url/.test(key);
+    const isPathKey = /^(path|file_path)$/.test(key) && parsed?.command === undefined;
+    let display = null;
+    if (isUrlKey) {
+      try { const u = new URL(value.trim()); display = `${u.hostname.replace(/^www\./, "")}${(u.pathname || "").replace(/\/$/, "").slice(0, 40)}`; } catch { display = value.slice(0, 56); }
+    } else if (isPathKey && /[\\/]/.test(value.trim())) {
+      const clean = String(value).trim().replace(/[\\/]+$/g, "");
+      display = clean.split(/[\\/]/).filter(Boolean).pop(); // show file/dir name only — compact and recognizable
+    } else if (/^(command|prompt|text|question)$/.test(key)) {
+      display = clipSubject(String(value).split("\n")[0], 56);
+    } else {
+      display = clipSubject(value, parsed ? 48 : 24); // streaming partials: keep short to avoid flicker spam
+    }
+
+    if (!display) continue;
+    return display; // Priority order reflects the tool's main argument — first match wins.
+  }
+
+  return null;
+}
+
 
 const ACTIVITY_ICON_PATHS = {
   terminal: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/>',
@@ -3535,139 +3673,70 @@ function activityIconSvg(iconName) {
   return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
 }
 
-function getToolActivityMeta(toolName) {
+function getToolActivityMeta(toolName, argsOrJson = undefined) {
   const name = String(toolName || "").trim();
   const normalized = name.toLowerCase();
+  let icon = "tool";
+  let label = null;
   if (TOOL_ACTIVITY_META[normalized]) {
-    const [icon, label] = TOOL_ACTIVITY_META[normalized];
-    return { icon, label, name: label };
+    [icon, label] = TOOL_ACTIVITY_META[normalized];
+  } else if (/telegram|social|profile/.test(normalized)) {
+    icon = "search"; label = "Ищу публичную информацию";
+  } else if (/search|browser|web/.test(normalized)) {
+    icon = "globe"; label = "Ищу в интернете";
+  } else if (/file|directory|folder/.test(normalized)) {
+    icon = "folder"; label = "Работаю с файлами";
+  } else if (/terminal|command|shell/.test(normalized)) {
+    icon = "terminal"; label = "Выполняю команду";
   }
-  if (/telegram|social|profile/.test(normalized)) return { icon: "search", label: "Ищу публичную информацию", name: "Поиск публичной информации" };
-  if (/search|browser|web/.test(normalized)) return { icon: "globe", label: "Ищу в интернете", name: "Поиск в интернете" };
-  if (/file|directory|folder/.test(normalized)) return { icon: "folder", label: "Работаю с файлами", name: "Работа с файлами" };
-  if (/terminal|command|shell/.test(normalized)) return { icon: "terminal", label: "Выполняю команду", name: "Команда в терминале" };
-  const friendly = name.replace(/[_-]+/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
-  return { icon: "tool", label: friendly ? `Выполняю: ${friendly}` : "Выполняю инструмент", name: friendly || "Инструмент" };
+
+  let friendly;
+  if (label) {
+    friendly = label;
+  } else {
+    const spelled = name.replace(/[_-]+/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
+    icon = "tool";
+    friendly = spelled ? `Выполняю: ${spelled}` : "Выполняю инструмент";
+  }
+
+  let subject = null;
+  try { subject = getToolSubject(normalized, argsOrJson); } catch { /* malformed streaming args — fall back to plain label */ }
+  if (subject) friendly = `${friendly}: ${clipSubject(subject, 60)}`;
+  const text = clipSubject(friendly || "Инструмент", 95);
+  return { icon, label: text, name: text };
 }
 
 function updateThinkingToggle(state) {
-  if (!state?.toggleNode) {
-    return;
+  const { toggleNode: toggle, detailsNode: details } = state;
+  const active = state.mode !== "done";
+  const hasDetails = state.timeline.length > 0;
+  toggle.classList.toggle("still-thinking", active);
+  toggle.classList.toggle("has-details", hasDetails);
+  toggle.setAttribute("aria-expanded", String(state.expanded && hasDetails));
+  toggle.setAttribute("aria-disabled", String(!hasDetails));
+  details.inert = !state.expanded;
+  details.classList.toggle("is-open", state.expanded && hasDetails);
+
+  const label = active
+    ? stopRequestInFlight ? "Останавливаю генерацию" : state.activityLabel
+    : hasDetails ? "Ход работы" : "Генерация завершена";
+  const activity = toggle.querySelector(".thinking-activity-text");
+  if (activity.textContent !== label) activity.textContent = label;
+
+  const icon = !active ? "check" : state.activeToolName ? getToolActivityMeta(state.activeToolName).icon : "brain";
+  if (toggle.dataset.icon !== icon) {
+    toggle.dataset.icon = icon;
+    toggle.querySelector(".thinking-activity-icon").innerHTML = activityIconSvg(icon);
   }
 
-  const toggle = state.toggleNode;
-  const toggleText = toggle.querySelector(".toggle-text");
-  const activityNode = toggle.querySelector(".thinking-activity-text");
-  const activityIcon = toggle.querySelector(".thinking-activity-icon");
-  const countNode = toggle.querySelector(".timeline-count");
-
-  toggle.classList.toggle("still-thinking", state.mode !== "done");
-  toggle.classList.toggle("mode-tool", state.mode === "tool" || state.mode === "tool_writing");
-
-  if (toggleText) {
-    if (state.mode === "tool_writing" && state.activeToolName) {
-      toggleText.textContent = `Пишет ${state.activeToolName}`;
-    } else if (state.mode === "tool_writing") {
-      toggleText.textContent = "Пишет инструмент";
-    } else if (state.mode === "tool" && state.activeToolName) {
-      toggleText.textContent = `Жду ${state.activeToolName}`;
-    } else if (state.toolCount > 0) {
-      toggleText.textContent = "Мысли и инструменты";
-    } else if (state.thoughtCount > 0 || getThinkingEventCount(state) > 0) {
-      toggleText.textContent = "Мысли";
-    } else if (state.mode === "thinking") {
-      toggleText.textContent = "Думаю";
-    } else {
-      toggleText.textContent = "Мысли";
-    }
-  }
-
-  if (activityNode) {
-    activityNode.textContent = state.activityLabel || "";
-    activityNode.classList.toggle("hidden", !state.activityLabel);
-  }
-  if (activityIcon) {
-    const meta = state.activeToolName ? getToolActivityMeta(state.activeToolName) : null;
-    activityIcon.innerHTML = activityIconSvg(meta?.icon || (state.mode === "done" ? "check" : "brain"));
-    activityIcon.classList.toggle("tool-active", Boolean(meta && state.mode !== "done"));
-  }
-
-  if (countNode) {
-    const eventCount = getThinkingEventCount(state);
-    if (eventCount > 0) {
-      if (state.toolCount > 0) {
-        countNode.textContent = `${state.toolCount} инстр. · ${eventCount} событ.`;
-      } else {
-        countNode.textContent = `${eventCount} событ.`;
-      }
-    } else if (state.mode !== "done") {
-      countNode.textContent = formatElapsedSeconds(state.startedAt);
-    } else {
-      countNode.textContent = "";
-    }
-  }
-}
-
-function clearThinkingIdleTimer(state) {
-  if (state?.idleTimer) {
-    clearTimeout(state.idleTimer);
-    state.idleTimer = null;
-  }
-}
-
-function setThinkingActivity(state, label, options = {}) {
-  if (!state) {
-    return;
-  }
-
-  state.activityLabel = label || "";
-  if (options.mode) {
-    state.mode = options.mode;
-  }
-  if (options.lastEventKind) {
-    state.lastEventKind = options.lastEventKind;
-  }
-  updateThinkingToggle(state);
-}
-
-function scheduleThinkingIdleActivity(state) {
-  if (!state || state.mode === "done") {
-    return;
-  }
-
-  clearThinkingIdleTimer(state);
-  state.idleTimer = window.setTimeout(() => {
-    if (!state || state.mode === "done") {
-      return;
-    }
-
-    if (state.mode === "tool_writing" && state.activeToolName) {
-      setThinkingActivity(state, `${getToolActivityMeta(state.activeToolName).label}…`);
-      return;
-    }
-
-    if (state.mode === "tool" && state.activeToolName) {
-      setThinkingActivity(state, `${getToolActivityMeta(state.activeToolName).label}…`);
-      return;
-    }
-
-    if (state.lastEventKind === "content") {
-      setThinkingActivity(state, "Модель продолжает писать ответ…");
-      return;
-    }
-
-    if (state.lastEventKind === "tool_result") {
-      setThinkingActivity(state, "Модель анализирует результат инструмента…");
-      return;
-    }
-
-    if (state.thoughtCount > 0 || String(state.buffer || "").trim()) {
-      setThinkingActivity(state, "Модель готовит следующий шаг…");
-      return;
-    }
-
-    setThinkingActivity(state, "Модель анализирует запрос…");
-  }, MODEL_ACTIVITY_IDLE_MS);
+  const count = toggle.querySelector(".timeline-count");
+  count.hidden = !state.stepTokens || state.expanded;
+  count.textContent = state.stepTokens
+    ? (state.stepTokensExact ? "" : "≈") + tokenCountFormat.format(state.stepTokens) + " ток."
+    : "";
+  count.title = state.stepTokensExact
+    ? "Токены, сгенерированные моделью за последний шаг"
+    : "Оценка токенов по тексту текущего шага";
 }
 
 function ensureThoughtTimelineEntry(state) {
@@ -3688,57 +3757,46 @@ function ensureThoughtTimelineEntry(state) {
 }
 
 function syncThoughtTimeline(state, content) {
-  state.buffer = content || state.buffer || "";
+  state.buffer = content || "";
+  if (!state.buffer.trim()) return;
+
   state.mode = "thinking";
   state.activeToolName = "";
+  state.activeToolArgs = null;
   state.lastEventKind = "thinking";
-  state.activityLabel = "Модель размышляет…";
-
-  if (!state.buffer.trim()) {
-    updateThinkingToggle(state);
-    scheduleThinkingIdleActivity(state);
-    return;
-  }
-
   const entry = ensureThoughtTimelineEntry(state);
   entry.content = state.buffer;
+  const now = performance.now();
+  if (now - (entry.summaryUpdatedAt ?? -Infinity) >= thoughtSummaryInterval) {
+    entry.summary = makeTimelinePreview(entry.content);
+    entry.summaryUpdatedAt = now;
+  }
+  state.activityLabel = entry.summary || "Обдумываю следующий шаг";
   updateThinkingToggle(state);
-  scheduleThinkingIdleActivity(state);
-  if (state.expanded) {
-    const row = state.contentNode?.querySelector(
-      `.timeline-row[data-entry-id="${CSS.escape(entry.id)}"]`
-    );
-    const thoughtBody = row?.querySelector(".timeline-thought-body");
-    const preview = row?.querySelector(".timeline-row-preview");
-    if (thoughtBody) {
-      patchStreamingRichText(thoughtBody, entry.content);
-      thoughtBody.dataset.entryId = entry.id;
-      if (preview) {
-        const summary = makeTimelinePreview(entry.content);
-        preview.textContent = summary.text;
-        row?.classList.toggle("summarizing", summary.summarizing);
-      }
-    } else {
-      renderThinkingTimeline(state, { animate: true });
-    }
+
+  if (!state.expanded) return;
+  const row = state.contentNode.querySelector('.timeline-row[data-entry-id="' + CSS.escape(entry.id) + '"]');
+  if (!row) {
+    renderThinkingTimeline(state);
+    return;
+  }
+  const preview = row.querySelector(".timeline-row-preview");
+  if (preview.textContent !== state.activityLabel) preview.textContent = state.activityLabel;
+  if (state.expandedRows.has(entry.id)) {
+    patchStreamingRichText(row.querySelector(".timeline-thought-body"), entry.content);
   }
 }
 
 function completeThoughtTimelineEntry(state) {
-  const entry = state.timeline.find((item) => item.type === "thought" && item.id === state.activeThoughtId);
-  if (!entry || !String(entry.content || "").trim()) {
-    return;
-  }
-
-  if (!entry.completed) {
-    entry.completed = true;
-    state.thoughtCount += 1;
-  }
+  if (!state.activeThoughtId) return;
+  const entry = state.timeline.find((item) => item.id === state.activeThoughtId);
   state.activeThoughtId = null;
-  updateThinkingToggle(state);
-  if (state.expanded) {
-    renderThinkingTimeline(state, { animate: true });
-  }
+  if (!entry || entry.completed) return;
+
+  entry.completed = true;
+  entry.summary = makeTimelinePreview(entry.content, true) || entry.summary;
+  state.thoughtCount += 1;
+  if (state.expanded) renderThinkingTimeline(state);
 }
 
 function addToolTimelineEntry(state, toolName, args, toolCallId) {
@@ -3746,7 +3804,9 @@ function addToolTimelineEntry(state, toolName, args, toolCallId) {
   state.mode = "tool";
   state.activeToolName = toolName || "";
   state.lastEventKind = "tool_call";
-  state.activityLabel = `${getToolActivityMeta(toolName).label}…`;
+
+  state.activeToolArgs = args || {};
+  state.activityLabel = `${getToolActivityMeta(toolName, args).label}…`;
 
   const entry = {
     id: toolCallId || createTimelineId(`tool-${toolName || "call"}`),
@@ -3761,7 +3821,6 @@ function addToolTimelineEntry(state, toolName, args, toolCallId) {
   state.timeline.push(entry);
   state.toolCount += 1;
   updateThinkingToggle(state);
-  scheduleThinkingIdleActivity(state);
   if (state.expanded) {
     renderThinkingTimeline(state);
   }
@@ -3779,12 +3838,10 @@ function updateToolTimelineEntry(state, toolCallId, result, success, images = []
   entry.images = getValidImageSources(images);
   state.mode = "thinking";
   state.activeToolName = "";
+  state.activeToolArgs = null;
   state.lastEventKind = "tool_result";
-  state.activityLabel = entry.success
-    ? `Анализирую результат: ${getToolActivityMeta(entry.name).name}…`
-    : `Разбираю ошибку: ${getToolActivityMeta(entry.name).name}…`;
+  state.activityLabel = entry.success ? "Проверяю результат инструмента" : "Разбираю ошибку инструмента";
   updateThinkingToggle(state);
-  scheduleThinkingIdleActivity(state);
   if (state.expanded) {
     renderThinkingTimeline(state);
   }
@@ -3807,10 +3864,15 @@ function upsertStreamingToolTimelineEntry(state, toolCallId, toolName, arguments
   state.mode = "tool_writing";
   state.activeToolName = toolName || "";
   state.lastEventKind = "tool_call";
-  state.activityLabel = `${getToolActivityMeta(toolName).label}…`;
+  state.activityLabel = `${getToolActivityMeta(toolName, argumentsJson).label}…`;
+
+  if (argumentsJson) {
+    state.activeToolArgs = argumentsJson; // Partial JSON is handled by regex in getToolSubject.
+  }
 
   const existing = state.timeline.find((item) => item.type === "tool_streaming" && item.id === toolCallId);
   if (existing) {
+
     existing.name = toolName || existing.name || "tool";
     existing.argsFormatted = formatStreamingToolArgs(argumentsJson);
     existing.stage = stage;
@@ -3829,7 +3891,6 @@ function upsertStreamingToolTimelineEntry(state, toolCallId, toolName, arguments
     state.toolCount += 1;
   }
   updateThinkingToggle(state);
-  scheduleThinkingIdleActivity(state);
   if (state.expanded) {
     const row = state.contentNode?.querySelector(
       `.timeline-row[data-entry-id="${CSS.escape(toolCallId)}"]`
@@ -3837,11 +3898,12 @@ function upsertStreamingToolTimelineEntry(state, toolCallId, toolName, arguments
     if (existing && row) {
       const nameNode = row.querySelector(".timeline-row-name");
       const argsNode = row.querySelector(".tool-args");
-      if (nameNode) nameNode.textContent = getToolActivityMeta(existing.name).name;
+      const streamMeta = getToolActivityMeta(existing.name, existing.argsFormatted);
+      if (nameNode) nameNode.textContent = streamMeta.name;
       const techNameNode = row.querySelector(".timeline-row-tech-name");
       if (techNameNode) techNameNode.textContent = existing.name;
       const iconNode = row.querySelector(".timeline-row-tool-icon");
-      if (iconNode) iconNode.innerHTML = activityIconSvg(getToolActivityMeta(existing.name).icon);
+      if (iconNode) iconNode.innerHTML = activityIconSvg(streamMeta.icon);
       if (argsNode) argsNode.textContent = existing.argsFormatted;
     } else {
       renderThinkingTimeline(state);
@@ -3856,9 +3918,8 @@ function finalizeStreamingToolTimelineEntry(state, toolCallId) {
   }
   entry.stage = "finish";
   entry.status = "queued";
-  state.activityLabel = `Готовлю запуск: ${getToolActivityMeta(entry.name).name}…`;
+  state.activityLabel = getToolActivityMeta(entry.name, entry.argsFormatted).name;
   updateThinkingToggle(state);
-  scheduleThinkingIdleActivity(state);
   if (state.expanded) {
     renderThinkingTimeline(state);
   }
@@ -3872,15 +3933,14 @@ function cancelStreamingToolTimelineEntry(state, toolCallId, reason = "Пото�
 
   entry.type = "tool";
   entry.status = "error";
-  entry.success = false;
-  entry.stage = "cancelled";
+
+
   entry.resultFormatted = reason || "Поток вызова инструмента прерван";
   state.mode = "thinking";
   state.activeToolName = "";
-  state.lastEventKind = "tool_result";
+  state.activeToolArgs = null;
   state.activityLabel = "Модель продолжает после ошибки инструмента…";
   updateThinkingToggle(state);
-  scheduleThinkingIdleActivity(state);
   if (state.expanded) {
     renderThinkingTimeline(state);
   }
@@ -3908,25 +3968,12 @@ function promoteStreamingToolToWorking(state, toolCallId, toolName, args) {
   state.mode = "tool";
   state.activeToolName = toolName || "";
   state.lastEventKind = "tool_call";
-  state.activityLabel = `${getToolActivityMeta(toolName).label}…`;
+  state.activeToolArgs = args || {};
+  state.activityLabel = `${getToolActivityMeta(toolName, args).label}…`;
   updateThinkingToggle(state);
-  scheduleThinkingIdleActivity(state);
   if (state.expanded) {
     renderThinkingTimeline(state);
   }
-}
-
-function stripHtmlForPreview(html) {
-  const tmp = document.createElement("div");
-  tmp.innerHTML = String(html || "").replace(/<br\s*\/?>/gi, " ");
-  return (tmp.textContent || tmp.innerText || "").replace(/\s+/g, " ").trim();
-}
-
-function formatTimelinePreview(text, maxLen = 90) {
-  const plain = stripHtmlForPreview(text);
-  if (!plain) return "(пусто)";
-  if (plain.length <= maxLen) return plain;
-  return plain.slice(0, maxLen).trimEnd() + "…";
 }
 
 function getTimelineRowStatus(entry) {
@@ -3954,96 +4001,69 @@ function getTimelineRowStatus(entry) {
   };
 }
 
-function makeTimelinePreview(content, maxLength = 90, completed = false) {
-  const text = String(content || "")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/```[\s\S]*?```/g, " фрагмент кода ")
-    .replace(/[`*_#>|\[\]()>~]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (!text) return { text: "…", summarizing: false };
+function makeTimelinePreview(content, completed = false) {
+  const source = String(content || "").slice(-1600)
+    .replace(/\x60{3}[\s\S]*?(?:\x60{3}|$)/g, " фрагмент кода ")
+    .replace(/<\/?[\w:-]+(?:\s[^<>]*)?>/g, " ");
+  const lines = source.split(/(?:\r?\n)+|(?<=[.!?])\s+/);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    let line = lines[index]
+      .replace(/^[\s#>*-]+/, "")
+      .replace(/[\x60*_]+/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!completed && line.length < 28) continue;
+    line = line
+      .replace(/^(?:(?:сначала|теперь|сейчас|итак)[,:\s]+)+/i, "")
+      .replace(/^(?:мне нужно|нужно|стоит|надо|я собираюсь|давайте)\s+/i, "")
+      .replace(/^(?:черновик|анализ|план|reasoning|analysis)\s*:\s*/i, "");
+    if (line.length < 12 || !/[\p{L}]{3}/u.test(line)) continue;
 
-  const threshold = 180;
-  const paragraphs = String(content || "")
-    .replace(/\r/g, "")
-    .split(/\n+/)
-    .map((part) => part.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim())
-    .filter(Boolean);
-  let latest = paragraphs.at(-1) || text;
-  const activeParagraphLength = latest.length;
-  if (paragraphs.length === 1 && latest.length > threshold) {
-    const sentences = latest.split(/(?<=[.!?])\s+/).filter(Boolean);
-    if (sentences.length > 1) latest = sentences.at(-1);
-  }
-
-  latest = latest
-    .replace(/```[\s\S]*?```/g, "фрагмент кода")
-    .replace(/[`*_#>|\[\]()>~]/g, " ")
-    .replace(/^(?:(?:let me|now i(?:'ll| will| need to)|i(?:'ll| will| need to| should)|let's|first|next|now)\b|(?:давай(?:те)?|сначала|теперь|сейчас|мне нужно|я должен|я проверю)\b)[,:\s-]*/i, "")
-    .replace(/^(?:key finding|main finding|вывод|ключевой вывод)\s*:\s*/i, "")
-    .replace(/\s+/g, " ")
-    .trim();
-
-  const sentences = latest.split(/(?<=[.!?])\s+/).filter(Boolean);
-  if (sentences.length > 1) {
-    const ignored = new Set(["the", "and", "for", "with", "this", "that", "from", "into", "then", "что", "это", "как", "для", "или", "при", "этот", "эта", "его"]);
-    latest = sentences
-      .map((sentence, index) => {
-        const words = sentence.toLowerCase().match(/[\p{L}\p{N}_-]{3,}/gu) || [];
-        const signal = words.filter((word) => !ignored.has(word)).length;
-        const meta = /^(?:let me|i will|i need to|now i|давай|теперь|сейчас)\b/i.test(sentence) ? 8 : 0;
-        return { sentence, score: signal - meta - index * 0.1 };
-      })
-      .sort((a, b) => b.score - a.score)[0].sentence;
-  }
-  if (!latest) latest = text;
-  const summarizing = !completed && activeParagraphLength >= threshold;
-  const preview = latest.length > maxLength
-    ? `${latest.slice(0, maxLength - 1).replace(/\s+\S*$/, "").trimEnd()}…`
-    : latest;
-  return { text: preview || "…", summarizing };
-}
-
-function renderThinkingTimeline(state, options = {}) {
-  if (!state?.contentNode) {
-    return;
-  }
-
-  // Remember which rows the user has expanded.
-  const expandedIds = new Set();
-  if (state.contentNode.querySelectorAll) {
-    for (const row of state.contentNode.querySelectorAll(".timeline-row")) {
-      if (row.classList.contains("expanded") && row.dataset.entryId) {
-        expandedIds.add(row.dataset.entryId);
+    const actions = [
+      [/^(?:проверить|проверю|проверяем)\s+/i, "Проверяю "],
+      [/^(?:найти|поищу|найду)\s+/i, "Ищу "],
+      [/^(?:прочитать|посмотреть|посмотрю|изучить)\s+/i, "Изучаю "],
+      [/^(?:внести|добавить|добавлю)\s+/i, "Добавляю "],
+      [/^(?:исправить|исправлю)\s+/i, "Исправляю "],
+      [/^(?:сравнить|сравню)\s+/i, "Сравниваю "],
+      [/^(?:запустить|запущу)\s+/i, "Запускаю "],
+      [/^(?:подготовить|подготовлю|собрать)\s+/i, "Готовлю "],
+      [/^(?:let me|i need to|i should|i will|i'll|we should|we need to)\s+/i, ""],
+    ];
+    for (const [pattern, replacement] of actions) {
+      if (pattern.test(line)) {
+        line = line.replace(pattern, replacement);
+        break;
       }
     }
+    return clipSubject(line.charAt(0).toLocaleUpperCase() + line.slice(1), 112).replace(/[.!?]$/, "");
   }
+  return "";
+}
 
-  // Preserve animation token-birth state across re-renders.
-  const previousThoughtBirths = new Map();
-  if (state.contentNode.querySelectorAll) {
-    for (const thoughtBody of state.contentNode.querySelectorAll(".timeline-thought-body[data-entry-id]")) {
-      previousThoughtBirths.set(thoughtBody.dataset.entryId, readTokenBirths(thoughtBody));
-    }
-  }
-
+function renderThinkingTimeline(state) {
+  const focusedRowId = state.contentNode.contains(document.activeElement)
+    ? document.activeElement.closest(".timeline-row")?.dataset.entryId
+    : null;
   const timelineHtml = state.timeline
     .map((entry) => {
       const status = getTimelineRowStatus(entry);
       const entryId = escapeHtml(entry.id || "");
-      const expandState = expandedIds.has(entry.id) ? "expanded" : "collapsed";
+      const expanded = state.expandedRows.has(entry.id);
+      const expandState = expanded ? "expanded" : "collapsed";
 
       if (entry.type === "tool_streaming") {
+        const streamMeta = getToolActivityMeta(entry.name, entry.argsFormatted);
         return `
-          <div class="timeline-row tool-row streaming ${expandState}" data-entry-id="${entryId}" data-entry-type="tool_streaming">
-            <div class="timeline-row-header">
+          <div class="timeline-row tool-row ${status.class} ${expandState}" data-entry-id="${entryId}" data-entry-type="tool_streaming">
+            <button type="button" class="timeline-row-header" aria-expanded="${expanded}">
               <span class="timeline-row-chevron" aria-hidden="true">▸</span>
-              <span class="timeline-row-dot streaming"></span>
-              <span class="timeline-row-tool-icon" aria-hidden="true">${activityIconSvg(getToolActivityMeta(entry.name).icon)}</span>
-              <span class="timeline-row-name">${escapeHtml(getToolActivityMeta(entry.name).name)}</span>
+              <span class="timeline-row-dot ${status.dotClass}"></span>
+              <span class="timeline-row-tool-icon" aria-hidden="true">${activityIconSvg(streamMeta.icon)}</span>
+              <span class="timeline-row-name">${escapeHtml(streamMeta.name)}</span>
               <span class="timeline-row-tech-name">${escapeHtml(entry.name)}</span>
-              <span class="timeline-row-status streaming">пишет…</span>
-            </div>
+              <span class="timeline-row-status ${status.class}">${escapeHtml(status.text)}</span>
+            </button>
             <div class="timeline-row-body">
               <pre class="tool-block tool-args">${escapeHtml(entry.argsFormatted)}</pre>
             </div>
@@ -4055,14 +4075,14 @@ function renderThinkingTimeline(state, options = {}) {
         const resultImagesHtml = buildImageGalleryHtml(entry.images || [], "timeline-tool-images");
         return `
           <div class="timeline-row tool-row ${entry.status} ${expandState}" data-entry-id="${entryId}" data-entry-type="tool">
-            <div class="timeline-row-header">
+            <button type="button" class="timeline-row-header" aria-expanded="${expanded}">
               <span class="timeline-row-chevron" aria-hidden="true">▸</span>
               <span class="timeline-row-dot ${status.dotClass}"></span>
-              <span class="timeline-row-tool-icon" aria-hidden="true">${activityIconSvg(getToolActivityMeta(entry.name).icon)}</span>
-              <span class="timeline-row-name">${escapeHtml(getToolActivityMeta(entry.name).name)}</span>
+              <span class="timeline-row-tool-icon" aria-hidden="true">${activityIconSvg(getToolActivityMeta(entry.name, entry.argsFormatted).icon)}</span>
+              <span class="timeline-row-name">${escapeHtml(getToolActivityMeta(entry.name, entry.argsFormatted).name)}</span>
               <span class="timeline-row-tech-name">${escapeHtml(entry.name)}</span>
               <span class="timeline-row-status ${status.class}">${escapeHtml(status.text)}</span>
-            </div>
+            </button>
             <div class="timeline-row-body">
               <pre class="tool-block tool-args">${escapeHtml(entry.argsFormatted)}</pre>
               ${entry.resultFormatted ? `
@@ -4075,17 +4095,14 @@ function renderThinkingTimeline(state, options = {}) {
       }
 
       const thoughtHtml = renderRichText(entry.content || "");
-      const thoughtSummary = makeTimelinePreview(entry.content || "", 90, entry.completed);
-      const thoughtPreview = thoughtSummary.text;
+      const thoughtPreview = entry.summary || makeTimelinePreview(entry.content, entry.completed) || "Обдумываю следующий шаг";
       return `
-        <div class="timeline-row thought-row ${entry.completed ? "completed" : "streaming"} ${thoughtSummary.summarizing ? "summarizing" : ""} ${expandState}" data-entry-id="${entryId}" data-entry-type="thought">
-          <div class="timeline-row-header">
+        <div class="timeline-row thought-row ${entry.completed ? "completed" : "streaming"} ${expandState}" data-entry-id="${entryId}" data-entry-type="thought">
+          <button type="button" class="timeline-row-header" aria-expanded="${expanded}">
             <span class="timeline-row-chevron" aria-hidden="true">▸</span>
             <span class="timeline-row-dot ${status.dotClass}"></span>
-            <span class="timeline-row-name">Мысль</span>
-            <span class="timeline-row-summary-indicator" aria-label="Обновляю краткое описание"></span>
             <span class="timeline-row-preview">${escapeHtml(thoughtPreview)}</span>
-          </div>
+          </button>
           <div class="timeline-row-body" data-entry-id="${entryId}">
             <div class="timeline-thought-body">${thoughtHtml || "<p>(пусто)</p>"}</div>
           </div>
@@ -4094,52 +4111,45 @@ function renderThinkingTimeline(state, options = {}) {
     })
     .join("");
 
-  state.contentNode.innerHTML = `<div class="thinking-timeline codex-timeline">${timelineHtml}</div>`;
+  state.contentNode.innerHTML = `<div class="thinking-timeline activity-timeline">${timelineHtml}</div>`;
 
-  // Click header to expand/collapse a single row.
-  if (state.contentNode.querySelectorAll) {
-    for (const row of state.contentNode.querySelectorAll(".timeline-row")) {
-      const header = row.querySelector(".timeline-row-header");
-      if (header) {
-        header.addEventListener("mousedown", (event) => {
-          // Клик по строке должен работать даже во время потокового обновления.
-          event.preventDefault();
-        });
-        header.addEventListener("click", () => {
-          row.classList.toggle("collapsed");
-          row.classList.toggle("expanded");
-        });
+  for (const row of state.contentNode.querySelectorAll(".timeline-row")) {
+    const header = row.querySelector(".timeline-row-header");
+    const id = row.dataset.entryId;
+    if (id === focusedRowId) header.focus({ preventScroll: true });
+    header.addEventListener("click", () => {
+      const expanded = row.classList.toggle("expanded");
+      row.classList.toggle("collapsed", !expanded);
+      header.setAttribute("aria-expanded", String(expanded));
+      if (!expanded) {
+        state.expandedRows.delete(id);
+        return;
       }
-    }
-  }
-
-  if (options.animate && state.contentNode.querySelectorAll) {
-    for (const entry of state.timeline) {
-      if (entry.type !== "thought") {
-        continue;
+      state.expandedRows.add(id);
+      const entry = state.timeline.find((item) => item.id === id);
+      if (entry?.type === "thought" && !entry.completed) {
+        const thoughtBody = row.querySelector(".timeline-thought-body");
+        thoughtBody.innerHTML = renderRichText(entry.content);
       }
-      const thoughtBody = state.contentNode.querySelector(`.timeline-row[data-entry-id="${entry.id}"] .timeline-thought-body`);
-      if (!thoughtBody) {
-        continue;
-      }
-      thoughtBody.dataset.entryId = entry.id;
-      animateStreamingTokens(thoughtBody, previousThoughtBirths.get(entry.id) || []);
-    }
+    });
   }
 }
 
-function finalizeThinkingState(state) {
-  clearThinkingIdleTimer(state);
+function finalizeThinkingState(state, interrupted = false) {
+  if (state.mode === "done") return;
   completeThoughtTimelineEntry(state);
-  finalizeActiveThoughtEntry(state);
   state.mode = "done";
   state.activeToolName = "";
-  state.activeThoughtId = null;
   state.activityLabel = "";
-  updateThinkingToggle(state);
-  if (state.expanded) {
-    renderThinkingTimeline(state);
+  for (const entry of state.timeline) {
+    if (entry.type === "tool_streaming" || entry.status === "working") {
+      entry.type = "tool";
+      entry.status = "error";
+      entry.resultFormatted ||= interrupted ? "Действие прервано" : "Результат не получен";
+    }
   }
+  updateThinkingToggle(state);
+  if (state.expanded) renderThinkingTimeline(state);
 }
 
 function shouldSuppressSystemErrorMessage(message) {
@@ -5551,6 +5561,7 @@ async function readEventStream(response, handlers) {
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
   let lastTokenTs = performance.now();
+  let lastPerfLogTs = -Infinity;
 
   function logPerf(event, data) {
     try {
@@ -5595,14 +5606,17 @@ async function readEventStream(response, handlers) {
         const now = performance.now();
         const sinceLastToken = now - lastTokenTs;
         if (["content_delta", "thinking_delta"].includes(payload.event)) {
-          logPerf("stream_event", {
-            event_type: payload.event,
-            read_ms: Math.round(readMs * 100) / 100,
-            handler_ms: Math.round(handlerMs * 100) / 100,
-            since_last_token_ms: Math.round(sinceLastToken * 100) / 100,
-            delta_len: (payload.delta || "").length,
-            total_len: (payload.content || "").length,
-          });
+          if (now - lastPerfLogTs >= 200) {
+            logPerf("stream_event", {
+              event_type: payload.event,
+              read_ms: Math.round(readMs * 100) / 100,
+              handler_ms: Math.round(handlerMs * 100) / 100,
+              since_last_token_ms: Math.round(sinceLastToken * 100) / 100,
+              delta_len: (payload.delta || "").length,
+              total_len: (payload.content || "").length,
+            });
+            lastPerfLogTs = now;
+          }
           lastTokenTs = now;
         }
       }
@@ -5614,51 +5628,96 @@ async function runChatStream(message, images, options = {}) {
 
   const { skipUserAppend = false, isVoiceSubmission = false } = options;
 
-  let thinkingNode = null;
   let assistantNode = null;
-  const thinkingNodes = [];
-  let streamPhase = "";
+  const activityNode = createMessage("thinking", "");
+  const state = thinkingStates.get(activityNode.thinkingStateId);
+  const stepBytes = new Map();
+  let streamPhase = "activity";
+  let frame = 0;
+  let pendingThought = null;
+  let pendingAnswer = null;
+  let receivedDone = false;
+  let localChangeReviewId = "";
   let assistantReplyClosed = false;
   let contextCompactionNotice = null;
 
-  function ensureThinkingNode() {
-    if (!thinkingNode || streamPhase === "assistant") {
-      thinkingNode = createMessage("thinking", "");
-      thinkingNodes.push(thinkingNode);
+  function trackGeneratedText(key, content) {
+    stepBytes.set(key, streamEncoder.encode(String(content || "")).length);
+    if (!state.stepTokensExact) {
+      const bytes = Array.from(stepBytes.values()).reduce((total, length) => total + length, 0);
+      state.stepTokens = Math.ceil(bytes / 4);
     }
-    streamPhase = "thinking";
-    return thinkingNode;
+  }
+
+  function flushStreamFrame() {
+    if (frame) cancelAnimationFrame(frame);
+    frame = 0;
+    if (pendingThought !== null) {
+      trackGeneratedText("thought", pendingThought);
+      syncThoughtTimeline(state, pendingThought);
+      pendingThought = null;
+    }
+    if (pendingAnswer !== null) {
+      const node = ensureAssistantNode();
+      trackGeneratedText("answer", pendingAnswer);
+      setMessageBody(node.bodyNode, pendingAnswer, { stream: true });
+      pendingAnswer = null;
+    }
+    updateThinkingToggle(state);
+    scrollToBottomIfFollowing();
+  }
+
+  function requestStreamFrame() {
+    if (!frame) frame = requestAnimationFrame(flushStreamFrame);
   }
 
   function ensureAssistantNode() {
-    if (!assistantNode || streamPhase !== "assistant") {
-      const previousState = thinkingNode?.thinkingStateId
-        ? thinkingStates.get(thinkingNode.thinkingStateId)
-        : null;
-      if (previousState) finalizeThinkingState(previousState);
+    if (streamPhase !== "assistant") {
+      completeThoughtTimelineEntry(state);
+      state.mode = "answer";
+      state.activeToolName = "";
+      state.activityLabel = "Пишу ответ";
       assistantNode = createMessage("assistant", "");
+      streamPhase = "assistant";
+      assistantReplyClosed = false;
     }
-    streamPhase = "assistant";
-    assistantReplyClosed = false;
     return assistantNode;
   }
 
   function currentThinkingState() {
-    const node = ensureThinkingNode();
-    return node.thinkingStateId ? thinkingStates.get(node.thinkingStateId) : null;
+    flushStreamFrame();
+    if (streamPhase === "assistant") {
+      highlightCodeBlocks(assistantNode.bodyNode);
+      chatLog.append(activityNode.article);
+      streamPhase = "activity";
+    }
+    return state;
   }
 
-  function finalizeThinkingNodes() {
-    for (const node of thinkingNodes) {
-      const state = node.thinkingStateId ? thinkingStates.get(node.thinkingStateId) : null;
-      if (!state) continue;
-      finalizeThinkingState(state);
-      if (!state.timeline.length) {
-        thinkingStates.delete(node.thinkingStateId);
-        node.article.remove();
-      }
+  function finishActivity(interrupted = false) {
+    flushStreamFrame();
+    if (assistantNode) highlightCodeBlocks(assistantNode.bodyNode);
+    finalizeThinkingState(state, interrupted);
+    if (!state.timeline.length && !state.stepTokens) {
+      thinkingStates.delete(activityNode.thinkingStateId);
+      activityNode.article.remove();
     }
   }
+
+  function beginGenerationStep() {
+    currentThinkingState();
+    completeThoughtTimelineEntry(state);
+    stepBytes.clear();
+    state.stepTokens = 0;
+    state.stepTokensExact = false;
+    state.mode = "prefill";
+    state.lastEventKind = "generation_start";
+    state.activeToolName = "";
+    state.activityLabel = "Обрабатываю контекст";
+    updateThinkingToggle(state);
+  }
+
+  document.body.classList.add("is-chat-streaming");
   try {
     const useRemoteModel = clientModeWithoutModel && executionTargetSelect?.value === "remote";
     const delegateToolsToRemote = !clientModeWithoutModel && executionTargetSelect?.value === "remote";
@@ -5674,28 +5733,39 @@ async function runChatStream(message, images, options = {}) {
     }
 
     await readEventStream(response, {
+      change_scope: ({ review_id }) => { localChangeReviewId = review_id || ""; },
+      generation_start: beginGenerationStep,
+      generation_usage: ({ tokens }) => {
+        flushStreamFrame();
+        if (Number.isInteger(tokens) && tokens > 0) {
+          state.stepTokens = tokens;
+          state.stepTokensExact = true;
+          updateThinkingToggle(state);
+        }
+      },
       thinking_delta: (payload) => {
-        const state = currentThinkingState();
-        if (state) syncThoughtTimeline(state, payload.content || state.buffer);
-        scrollToBottomIfFollowing();
+        if (state.lastEventKind === "tool_result") beginGenerationStep();
+        if (streamPhase === "assistant" || pendingAnswer !== null) currentThinkingState();
+        pendingThought = payload.content ?? "";
+        requestStreamFrame();
       },
       thinking_block: (payload) => {
-        const state = currentThinkingState();
-        if (state) {
-          syncThoughtTimeline(state, payload.content || state.buffer);
-          completeThoughtTimelineEntry(state);
-        }
-        scrollToBottomIfFollowing();
+        if (state.lastEventKind === "tool_result") beginGenerationStep();
+        currentThinkingState();
+        pendingThought = payload.content ?? "";
+        flushStreamFrame();
+        completeThoughtTimelineEntry(state);
       },
       content_delta: (payload) => {
-        stopLiveStatusTimer();
-        markGenerationProgressGenerating();
+        if (state.lastEventKind === "tool_result") beginGenerationStep();
+        if (streamPhase !== "assistant" && pendingAnswer === null) {
+          stopLiveStatusTimer();
+          markGenerationProgressGenerating();
+          setLiveStatus("Пишу ответ…", true);
+        }
         bumpGenerationProgress(1.5);
-        setLiveStatus("Печатает ответ...", true);
-
-        const node = ensureAssistantNode();
-        setMessageBody(node.bodyNode, payload.content || "", { stream: true });
-        scrollToBottomIfFollowing();
+        pendingAnswer = payload.content ?? "";
+        requestStreamFrame();
       },
       prompt_progress: (payload) => {
         if (typeof payload.percent === "number") {
@@ -5705,6 +5775,10 @@ async function runChatStream(message, images, options = {}) {
           generationProgressPhase = "thinking";
           updateGenerationProgressUI();
           setLiveStatus(`Обработка контекста: ${Math.round(payload.percent)}%`, true);
+          if (state.mode === "prefill") {
+            state.activityLabel = `Обрабатываю контекст · ${Math.round(payload.percent)}%`;
+            updateThinkingToggle(state);
+          }
         }
       },
       decode_progress: (payload) => {
@@ -5745,6 +5819,7 @@ async function runChatStream(message, images, options = {}) {
           return;
         }
         activeStreamingToolCalls.set(toolId, { toolName: payload.tool_name || "", stage: "delta" });
+        trackGeneratedText(toolId, (payload.tool_name || "") + (payload.arguments_json || ""));
         upsertStreamingToolTimelineEntry(state, toolId, payload.tool_name || "", payload.arguments_json || "", "delta");
         scrollToBottomIfFollowing();
       },
@@ -5755,6 +5830,7 @@ async function runChatStream(message, images, options = {}) {
           return;
         }
         activeStreamingToolCalls.set(toolId, { toolName: payload.tool_name || "", stage: "finish" });
+        trackGeneratedText(toolId, (payload.tool_name || "") + (payload.arguments_json || ""));
         upsertStreamingToolTimelineEntry(state, toolId, payload.tool_name || "", payload.arguments_json || "", "finish");
         finalizeStreamingToolTimelineEntry(state, toolId);
         scrollToBottomIfFollowing();
@@ -5774,11 +5850,14 @@ async function runChatStream(message, images, options = {}) {
       },
       tool_call: (payload) => {
         stopLiveStatusTimer();
-        const statusText = `${getToolActivityMeta(payload.tool_name).label}…`;
+        const statusText = `${getToolActivityMeta(payload.tool_name, payload.args || {}).label}…`;
         setLiveStatus(statusText, true);
         const state = currentThinkingState();
         const iter = payload.iteration ?? 0;
         const toolId = payload.tool_call_id || `tool-${payload.tool_name}-${iter}`;
+        if (!stepBytes.has(toolId)) {
+          trackGeneratedText(toolId, (payload.tool_name || "") + formatToolPayload(payload.args));
+        }
         if (payload.tool_name === "generate_image") {
           const args = payload.args || {};
           const placeholderMessage = createMessage("assistant", "");
@@ -5825,19 +5904,42 @@ async function runChatStream(message, images, options = {}) {
         }
       },
       context_compaction_start: (payload) => {
+        currentThinkingState();
+        state.activityLabel = "Сжимаю контекст";
+        updateThinkingToggle(state);
         liveStatus?.classList.add("is-compacting");
         const used = Number(payload.used || 0).toLocaleString("ru-RU");
         const capacity = Number(payload.capacity || 0).toLocaleString("ru-RU");
-        setLiveStatus(`Сжимаю контекст: ${used} из ${capacity} токенов…`, true);
+        setLiveStatus(`Сжимаю контекст: ${used} из ${capacity} токенов · этап 1/2`, true);
         if (!contextCompactionNotice || !contextCompactionNotice.article.classList.contains("is-running")) {
-          contextCompactionNotice = addMessage("system", "Сжимаю контекст и сохраняю текущий шаг задачи…");
+          contextCompactionNotice = addMessage("system", "Собираю старые шаги и освобождаю место для продолжения…");
           contextCompactionNotice.article.classList.add("context-compaction-note", "is-running");
         }
+        contextCompactionNotice?.article.classList.remove("is-briefing");
+        contextCompactionNotice?.article.classList.add("is-algorithmic");
         if (liveStatusProgress) {
           liveStatusProgress.classList.remove("hidden");
-          liveStatusProgress.classList.add("is-indeterminate");
-          liveStatusProgressBar.style.width = "42%";
-          liveStatusProgressText.textContent = "…";
+          liveStatusProgress.classList.remove("is-indeterminate");
+          liveStatusProgressBar.style.width = "28%";
+          liveStatusProgressText.textContent = "1/2";
+        }
+      },
+      context_compaction_phase: (payload) => {
+        if (payload.phase !== "brief") return;
+        const detail = Number(payload.algorithm_chars || 0);
+        setLiveStatus("Собираю краткую выжимку активной моделью · этап 2/2", true);
+        if (contextCompactionNotice) {
+          contextCompactionNotice.article.classList.remove("is-algorithmic");
+          contextCompactionNotice.article.classList.add("is-briefing");
+          setMessageBody(
+            contextCompactionNotice.bodyNode,
+            `Старая история свёрнута. Готовлю техническую выжимку (${detail.toLocaleString("ru-RU")} знаков)…`
+          );
+        }
+        if (liveStatusProgress) {
+          liveStatusProgress.classList.remove("hidden", "is-indeterminate");
+          liveStatusProgressBar.style.width = "68%";
+          liveStatusProgressText.textContent = "2/2";
         }
       },
       context_compaction_done: async (payload) => {
@@ -5847,11 +5949,20 @@ async function runChatStream(message, images, options = {}) {
           liveStatusProgress.classList.add("hidden");
         }
         if (contextCompactionNotice) {
+          const ratio = Number(payload.compaction_ratio);
+          const reduction = Number.isFinite(ratio) ? Math.max(0, Math.min(99, Math.round((1 - ratio) * 100))) : null;
+          const note = payload.briefed
+            ? reduction == null
+              ? "Контекст сжат и свёрнут в краткую выжимку. Jarvis продолжает задачу с сохранёнными свежими шагами."
+              : `Токенизатор подтвердил сокращение контекста на ${reduction}%. Jarvis продолжает задачу с краткой выжимкой и сохранёнными свежими шагами.`
+            : payload.brief_warning
+              ? `Старая история алгоритмически свёрнута. Краткая выжимка модели не удалась: ${payload.brief_warning}. Jarvis продолжает с сохранённой историей.`
+              : "Контекст сжат алгоритмически. Jarvis продолжает задачу с сохранёнными свежими шагами.";
           setMessageBody(
             contextCompactionNotice.bodyNode,
-            "Контекст сжат автоматически. Jarvis продолжает задачу с сохранённым контекстом."
+            note
           );
-          contextCompactionNotice.article.classList.remove("is-running");
+          contextCompactionNotice.article.classList.remove("is-running", "is-algorithmic", "is-briefing");
           contextCompactionNotice.article.classList.add("is-complete");
 
           // Replace the old visible transcript with the compact marker while
@@ -5887,7 +5998,7 @@ async function runChatStream(message, images, options = {}) {
               ? `Контекст сжат, но продолжить не удалось: ${reason}`
               : `Автоматическое сжатие контекста не выполнено: ${reason}`
           );
-          contextCompactionNotice.article.classList.remove("is-running");
+          contextCompactionNotice.article.classList.remove("is-running", "is-algorithmic", "is-briefing");
           contextCompactionNotice.article.classList.add("is-error");
         }
         setLiveStatus(
@@ -5906,6 +6017,7 @@ async function runChatStream(message, images, options = {}) {
         }
       },
       final: (payload) => {
+        flushStreamFrame();
         stopLiveStatusTimer();
         finishGenerationProgress();
 
@@ -5931,18 +6043,24 @@ async function runChatStream(message, images, options = {}) {
         // накопленный текст и не портим markdown-форматирование.
         if (!finalText && currentRawText) {
           assistantReplyClosed = true;
-        } else if (finalText && currentRawText !== finalText) {
+        } else if (finalText && (streamPhase !== "assistant" || currentRawText !== finalText)) {
           const node = ensureAssistantNode();
+          trackGeneratedText("answer", rawFinalContent);
           setMessageBody(node.bodyNode, rawFinalContent);
           assistantReplyClosed = true;
         }
 
-        finalizeThinkingNodes();
+        finishActivity();
 
         if (assistantNode) renderMessageSpeed(assistantNode.article, payload.timings);
         const changedFiles = payload.changes?.files || [];
-        if (changedFiles.length && assistantNode) {
-          renderChangeReviewButton(assistantNode.article, payload.changes);
+        if (changedFiles.length) {
+          if (!assistantNode) assistantNode = createMessage("assistant", "");
+          renderChangeReviewButton(assistantNode.article, {
+            ...payload.changes,
+            remote_model: useRemoteModel,
+            local_review_id: localChangeReviewId,
+          });
         }
       },
       user_prompt: (payload) => {
@@ -5957,29 +6075,34 @@ async function runChatStream(message, images, options = {}) {
       user_prompt_keepalive: () => {
         // No-op: the event keeps the SSE stream alive while the modal is open.
       },
-      done: () => {
+      done: (payload) => {
+        receivedDone = true;
+        finishActivity();
         stopLiveStatusTimer();
         clearImageGenPlaceholders();
         if (!assistantNode) assistantNode = createMessage("assistant", "");
         if (!assistantNode.bodyNode.textContent.trim() && !assistantReplyClosed) {
           setMessageBody(assistantNode.bodyNode, "(пустой ответ)");
         }
-        finalizeThinkingNodes();
+        if (payload.changes?.files?.length) {
+          renderChangeReviewButton(assistantNode.article, {
+            ...payload.changes,
+            remote_model: useRemoteModel,
+            local_review_id: localChangeReviewId,
+          });
+        }
         setLiveStatus("Готов к работе", false);
         persistCurrentChatState();
       },
     });
   } catch (error) {
     stopLiveStatusTimer();
-    for (const node of thinkingNodes) {
-      if (node.thinkingStateId) thinkingStates.delete(node.thinkingStateId);
-      node.article.remove();
-    }
-    assistantNode?.article.remove();
     addMessage("system", `Ошибка чата: ${error.message}`);
     setLiveStatus("Ошибка чата", false);
     await persistCurrentChatState({ immediate: true });
   } finally {
+    if (!receivedDone) finishActivity(true);
+    document.body.classList.remove("is-chat-streaming");
     setGeneratingState(false);
     await persistCurrentChatState({ immediate: true });
     refreshContext();
@@ -6201,7 +6324,6 @@ if (chatList) {
   });
 }
 document.addEventListener("click", (event) => {
-  // Timeline rows are always expanded; no toggle behaviour needed.
   if (!event.target.closest(".chat-menu-wrap")) {
     if (openChatMenuId !== null) {
       openChatMenuId = null;
@@ -6345,6 +6467,62 @@ async function refreshRemoteDevices() {
   }
 }
 
+async function loadWebSearchSettings() {
+  if (!webSearchStatusEl) return;
+  try {
+    const response = await fetch("/api/settings/web-search");
+    const payload = await response.json();
+    if (!response.ok || !payload.ok) throw new Error(payload.detail || "HTTP " + response.status);
+
+    webSearchClearBtn?.classList.toggle("hidden", !payload.configured);
+    if (googleApiKeyInput && document.activeElement !== googleApiKeyInput) {
+      googleApiKeyInput.value = "";
+      googleApiKeyInput.placeholder = payload.configured ? `Ключ сохранён (${payload.google_api_key_masked})` : "Вставьте ключ из AI Studio…";
+    }
+    webSearchStatusEl.textContent = payload.configured
+      ? "Поиск идёт через Google Search API. Резервная цепочка включается при ошибке или переполнении квоты."
+      : (payload.note || "");
+  } catch (error) {
+    if (webSearchStatusEl) webSearchStatusEl.textContent = `Не удалось загрузить настройку: ${String(error.message || error).slice(0, 160)}`;
+  }
+}
+
+async function saveWebSearchApiKey(clearKey) {
+  if (!googleApiKeyInput || !webSearchSaveBtn) return;
+  const api_key = clearKey ? "" : googleApiKeyInput.value.trim();
+  webSearchSaveBtn.disabled = true;
+  try {
+    const response = await fetch("/api/settings/web-search", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(clearKey ? { clear: true } : { api_key }),
+    });
+    const payload = await response.json();
+    if (!response.ok || !payload.ok) throw new Error(payload.detail || "HTTP " + response.status);
+
+    googleApiKeyInput.value = "";
+    loadWebSearchSettings();
+  } catch (error) {
+    if (webSearchStatusEl) webSearchStatusEl.textContent = `Ошибка сохранения: ${String(error.message || error).slice(0, 200)}`;
+  } finally {
+    webSearchSaveBtn.disabled = false;
+  }
+}
+
+loadWebSearchSettings();
+
+if (webSearchSaveBtn) {
+  webSearchSaveBtn.addEventListener("click", () => saveWebSearchApiKey(false));
+}
+if (googleApiKeyInput) {
+  googleApiKeyInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") saveWebSearchApiKey(false);
+  });
+}
+if (webSearchClearBtn) {
+  webSearchClearBtn.addEventListener("click", () => saveWebSearchApiKey(true));
+}
+
 refreshRemoteDevices();
 
 remoteDiscoveryRefreshBtn?.addEventListener("click", refreshRemoteDevices);
@@ -6462,7 +6640,19 @@ if (settingsBackdrop) {
   settingsBackdrop.addEventListener("click", () => setSettingsDrawerOpen(false));
 }
 window.addEventListener("keydown", (event) => {
+  const keyTarget = event.target;
+  const typing = keyTarget && (keyTarget.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(keyTarget.tagName));
+  if (!typing && event.shiftKey && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+    event.preventDefault();
+    if (currentChatId) summarizeChat(currentChatId);
+    return;
+  }
   if (event.key === "Escape") {
+    if (activeChangeReview) {
+      closeChangeReview();
+      return;
+    }
+    window.SidebarDrawer?.close();
     setSettingsDrawerOpen(false);
     if (userPromptModal && !userPromptModal.classList.contains("hidden")) {
       cancelUserPrompt();
@@ -6743,6 +6933,19 @@ if (pastePreview) {
 
 // === Инициализация при загрузке ===
 async function initApp() {
+  // Visual-test mode: ?vtest renders the shell UI without the backend (for style screenshots).
+  const vparams = new URLSearchParams(location.search);
+  if (vparams.has("vtest")) {
+    loadingScreen?.classList.add("hidden");
+    document.querySelector(".shell")?.classList.remove("hidden");
+    if (window.SidebarDrawer && window.matchMedia("(max-width: 900px)").matches) return; // drawer closed by default in vtest
+    const sidebar = document.querySelector(".sidebar"), overlay = document.getElementById("sidebar-overlay");
+    if (vparams.get("open") === "1" && sidebar) {
+      sidebar.classList.add("is-open");
+      overlay?.classList.remove("hidden");
+    }
+    return;
+  }
   try {
     if (startupSubtitle) startupSubtitle.textContent = "Запускаю рабочее пространство Jarvis…";
     if (loadingStatusText) loadingStatusText.textContent = "Читаю настройки и ищу пресеты…";
@@ -6765,4 +6968,49 @@ initApp();
 setInterval(pollVoiceState, 250);
 setInterval(renderChatList, 60000);
 setInterval(refreshBackgroundTasks, 2000);
+
+// === Responsive sidebar drawer (<=900px): burger toggle, overlay, auto-close ===
+(function initSidebarDrawer() {
+  const sidebar = document.querySelector(".sidebar");
+  const toggleBtn = document.getElementById("sidebar-toggle-btn");
+  const overlay = document.getElementById("sidebar-overlay");
+  if (!sidebar || !toggleBtn) return;
+
+  const isNarrow = () => window.matchMedia("(max-width: 900px)").matches;
+
+  function setSidebarOpen(open) {
+    sidebar.classList.toggle("is-open", open);
+    overlay?.classList.toggle("hidden", !open);
+    toggleBtn.setAttribute("aria-expanded", String(open));
+  }
+  const closeSidebar = () => isNarrow() && setSidebarOpen(false);
+
+  window.addEventListener("resize", () => {
+    const narrow = isNarrow();
+    toggleBtn.classList.toggle("hidden", !narrow);
+    if (!narrow) setSidebarOpen(false);
+  });
+
+  toggleBtn.classList.toggle("hidden", !isNarrow());
+  toggleBtn.setAttribute("aria-expanded", String(sidebar.classList.contains("is-open")));
+  toggleBtn.addEventListener("click", (event) => {
+    event.stopPropagation();
+    setSidebarOpen(!sidebar.classList.contains("is-open"));
+  });
+  overlay?.addEventListener("click", () => setSidebarOpen(false));
+
+  // Close after picking a chat / using sidebar actions, and on Escape.
+  sidebar.addEventListener(
+    "click",
+    (event) => {
+      const target = event.target;
+      if (!target.closest(".chat-list-item, .sidebar-new-chat, .sidebar-settings-btn")) return;
+      setTimeout(closeSidebar, 160); // let the chat switch animation start first
+    },
+    true,
+  );
+
+  window.SidebarDrawer = { close: closeSidebar };
+})();
+
 setInterval(refreshActivePlan, 2000);

@@ -2,13 +2,13 @@
 fastapi
 uvicorn[standard]
 requests
-fastembed>=0.9,<1
 pywebview
 playwright
 zeroconf>=0.132
 Pillow
 spacy
 pytextrank
+fastembed>=0.9.1,<1
 easyocr
 pywinauto
 sounddevice

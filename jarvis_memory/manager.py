@@ -3,16 +3,23 @@
 from __future__ import annotations
 
 import array
+import collections
 import hashlib
 import json
+import logging
 import math
 import re
 import sqlite3
 import threading
+import time
+from contextlib import closing
 from datetime import datetime
-from typing import Any, Dict, Iterable, List, Tuple
+from pathlib import Path
+from typing import Any, Dict, Iterable, List
 
 from jarvis_core.constants import MEMORY_DB_FILE, MEMORY_FILE
+
+logger = logging.getLogger(__name__)
 
 
 class MemoryManager:
@@ -20,11 +27,16 @@ class MemoryManager:
 
     MAX_CHARS = 5000
     CHUNK_CHARS = 500
-    VECTOR_DIMENSIONS = 384
+    VECTOR_DIMENSIONS = 4096
+    HASH_MODEL = "local-hash-ngrams-v2"
     EMBEDDING_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    EMBEDDING_VERSION = f"{EMBEDDING_MODEL}:fastembed-onnx-q-v1"
+    MODEL_CACHE = Path.home() / ".cache" / "jarvis" / "fastembed"
+    MODEL_RETRY_SECONDS = 300
+    _timestamp_prefix = re.compile(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]\s*")
     _lock = threading.RLock()
     _embedder = None
-    _embedder_failed = False
+    _next_model_attempt = 0.0
 
     @classmethod
     def _connect(cls) -> sqlite3.Connection:
@@ -101,50 +113,87 @@ class MemoryManager:
         return len(chunks)
 
     @classmethod
-    def _load_embedder(cls):
-        if cls._embedder is not None or cls._embedder_failed:
-            return cls._embedder
-        try:
-            from fastembed import TextEmbedding
-
-            cls._embedder = TextEmbedding(model_name=cls.EMBEDDING_MODEL)
-        except Exception:
-            # Hash embeddings below keep memory search available offline and on
-            # installations where the optional semantic model is not installed.
-            cls._embedder_failed = True
-        return cls._embedder
+    def _tokens(cls, text: str) -> List[str]:
+        normalized = re.sub(r"\s+", " ", str(text or "").lower().replace("ё", "е")).strip()
+        return re.findall(r"[\w]+", normalized, flags=re.UNICODE)
 
     @classmethod
     def _hash_embedding(cls, text: str) -> List[float]:
-        normalized = re.sub(r"\s+", " ", str(text or "").lower()).strip()
-        words = re.findall(r"[\w-]+", normalized, flags=re.UNICODE)
-        features = list(words)
-        features.extend(f"{left} {right}" for left, right in zip(words, words[1:]))
-        compact = re.sub(r"\s+", "", normalized)
-        features.extend(compact[index:index + 3] for index in range(max(0, len(compact) - 2)))
+        words = cls._tokens(text)
+        # Keep word identity strongest, add adjacent word pairs for phrases,
+        # and use character n-grams to make inflected Russian words overlap.
+        features = collections.Counter()
+        for word in words:
+            features[f"w:{word}"] += 1.5
+        for left, right in zip(words, words[1:]):
+            features[f"p:{left}_{right}"] += 0.8
+        for word in words:
+            padded = f"^{word}$"
+            if len(word) >= 3:
+                for index in range(len(padded) - 2):
+                    features[f"c:{padded[index:index + 3]}"] += 0.22
 
         vector = [0.0] * cls.VECTOR_DIMENSIONS
-        for feature in features:
+        for feature, weight in features.items():
             digest = hashlib.blake2b(feature.encode("utf-8"), digest_size=8).digest()
-            value = int.from_bytes(digest[:4], "little")
-            index = value % cls.VECTOR_DIMENSIONS
+            index = int.from_bytes(digest[:4], "little") % cls.VECTOR_DIMENSIONS
             sign = 1.0 if digest[4] & 1 else -1.0
-            vector[index] += sign
+            # Sublinear term frequency prevents repeated words from dominating.
+            vector[index] += sign * weight * (1.0 + math.log1p(weight))
         norm = math.sqrt(sum(value * value for value in vector))
         return [value / norm for value in vector] if norm else vector
 
     @classmethod
-    def _embed(cls, text: str, query: bool = False) -> Tuple[List[float], str]:
-        embedder = cls._load_embedder()
-        if embedder is not None:
-            try:
-                method = embedder.query_embed if query else embedder.embed
-                vector = next(iter(method([text])))
-                return [float(value) for value in vector], cls.EMBEDDING_MODEL
-            except Exception:
-                cls._embedder = None
-                cls._embedder_failed = True
-        return cls._hash_embedding(text), "multilingual-hash-chargram-v1"
+    def _load_embedder(cls) -> None:
+        try:
+            from fastembed import TextEmbedding
+
+            embedder = TextEmbedding(
+                model_name=cls.EMBEDDING_MODEL,
+                cache_dir=str(cls.MODEL_CACHE),
+                threads=2,
+            )
+        except Exception as exc:
+            logger.warning("Memory will use lexical retrieval: %s", type(exc).__name__)
+            with cls._lock:
+                cls._next_model_attempt = time.monotonic() + cls.MODEL_RETRY_SECONDS
+            return
+
+        with cls._lock:
+            cls._embedder = embedder
+
+    @classmethod
+    def _start_embedder(cls) -> None:
+        # Called with _lock held. An infinite deadline marks an active or successful load.
+        if cls._next_model_attempt <= time.monotonic():
+            cls._next_model_attempt = math.inf
+            threading.Thread(target=cls._load_embedder, name="jarvis-memory-model", daemon=True).start()
+
+    @classmethod
+    def _lexical_scores(cls, query_words: List[str], rows) -> Dict[int, float]:
+        """Small BM25-style boost for exact words, complementary to vectors."""
+        if not query_words or not rows:
+            return {}
+        tokenized = [cls._tokens(row["content"]) for row in rows]
+        document_frequencies = collections.Counter()
+        for words in tokenized:
+            document_frequencies.update(set(words))
+        avg_length = sum(map(len, tokenized)) / max(1, len(tokenized))
+        total = len(rows)
+        scores: Dict[int, float] = {}
+        for index, words in enumerate(tokenized):
+            frequencies = collections.Counter(words)
+            score = 0.0
+            for word in set(query_words):
+                tf = frequencies.get(word, 0)
+                if not tf:
+                    continue
+                df = document_frequencies[word]
+                idf = math.log(1.0 + (total - df + 0.5) / (df + 0.5))
+                denominator = tf + 1.2 * (1.0 - 0.75 + 0.75 * len(words) / max(1.0, avg_length))
+                score += idf * tf * 2.2 / denominator
+            scores[index] = score / (score + 2.0)
+        return scores
 
     @staticmethod
     def _vector_blob(vector: Iterable[float]) -> bytes:
@@ -167,24 +216,29 @@ class MemoryManager:
         return dot / (left_norm * right_norm) if left_norm and right_norm else 0.0
 
     @classmethod
-    def _ensure_vectors(cls, connection: sqlite3.Connection, model: str) -> None:
-        rows = connection.execute(
-            "SELECT id, content FROM memory_records WHERE embedding IS NULL OR embedding_model != ?",
-            (model,),
-        ).fetchall()
-        if not rows:
-            return
-        updates = []
-        for row in rows:
-            vector, actual_model = cls._embed(row["content"], query=False)
-            if actual_model != model:
-                # Do not mix vectors from different embedding spaces.
-                return
-            updates.append((cls._vector_blob(vector), model, row["id"]))
-        connection.executemany(
-            "UPDATE memory_records SET embedding=?, embedding_model=? WHERE id=?", updates
-        )
-        connection.commit()
+    def _semantic_scores(cls, connection: sqlite3.Connection, rows, query: str) -> List[float]:
+        query_vector = next(cls._embedder.embed([query])).tolist()
+        missing = [
+            row for row in rows
+            if row["embedding_model"] != cls.EMBEDDING_VERSION or not row["embedding"]
+        ]
+        blobs = {}
+        if missing:
+            texts = [cls._timestamp_prefix.sub("", row["content"]) for row in missing]
+            vectors = cls._embedder.embed(texts, batch_size=32)
+            blobs = {
+                row["id"]: cls._vector_blob(vector)
+                for row, vector in zip(missing, vectors, strict=True)
+            }
+            connection.executemany(
+                "UPDATE memory_records SET embedding=?, embedding_model=? WHERE id=?",
+                [(blob, cls.EMBEDDING_VERSION, row_id) for row_id, blob in blobs.items()],
+            )
+            connection.commit()
+        return [
+            cls._cosine(query_vector, cls._blob_vector(blobs.get(row["id"], row["embedding"])))
+            for row in rows
+        ]
 
     @classmethod
     def read(cls) -> Dict[str, Any]:
@@ -193,6 +247,8 @@ class MemoryManager:
                 rows = connection.execute(
                     "SELECT content, created_at FROM memory_records ORDER BY id"
                 ).fetchall()
+                if rows:
+                    cls._start_embedder()
             content = "\n\n".join(row["content"] for row in rows)
             last_updated = rows[-1]["created_at"] if rows else cls._now()
             return {"success": True, "content": content or "Память пуста.", "last_updated": last_updated}
@@ -243,26 +299,50 @@ class MemoryManager:
         if not text:
             return []
         try:
-            with cls._lock, cls._connect() as connection:
-                if not connection.execute("SELECT 1 FROM memory_records LIMIT 1").fetchone():
-                    return []
-                query_vector, model = cls._embed(text, query=True)
-                cls._ensure_vectors(connection, model)
+            with cls._lock, closing(cls._connect()) as connection:
                 rows = connection.execute(
-                    "SELECT id, content, created_at, embedding FROM memory_records "
-                    "WHERE embedding_model=? AND embedding IS NOT NULL",
-                    (model,),
+                    "SELECT id, content, created_at, embedding, embedding_model "
+                    "FROM memory_records ORDER BY id",
                 ).fetchall()
+                if not rows:
+                    return []
+                cls._start_embedder()
+                query_words = cls._tokens(text)
+                lexical_scores = cls._lexical_scores(query_words, rows)
+                semantic_scores = []
+                if cls._embedder is not None:
+                    try:
+                        semantic_scores = cls._semantic_scores(connection, rows, text)
+                    except Exception as exc:
+                        connection.rollback()
+                        logger.warning("Memory embedding failed: %s", type(exc).__name__)
+
+                if semantic_scores:
+                    scores = [
+                        0.85 * similarity + 0.15 * lexical_scores.get(index, 0.0)
+                        for index, similarity in enumerate(semantic_scores)
+                    ]
+                    threshold = 0.34
+                else:
+                    query_vector = cls._hash_embedding(text)
+                    scores = [
+                        0.75 * cls._cosine(
+                            query_vector,
+                            cls._blob_vector(row["embedding"])
+                            if row["embedding_model"] == cls.HASH_MODEL and row["embedding"]
+                            else cls._hash_embedding(row["content"]),
+                        ) + 0.25 * lexical_scores.get(index, 0.0)
+                        for index, row in enumerate(rows)
+                    ]
+                    threshold = 0.12
                 ranked = [
-                    (cls._cosine(query_vector, cls._blob_vector(row["embedding"])), row)
-                    for row in rows
+                    (score, row) for score, row in zip(scores, rows) if score >= threshold
                 ]
                 ranked.sort(key=lambda item: item[0], reverse=True)
                 return [
                     {"content": row["content"], "created_at": row["created_at"], "score": score}
-                    for score, row in ranked
-                    if score >= 0.12
-                ][:max(1, int(limit))]
+                    for score, row in ranked[:max(1, int(limit))]
+                ]
         except Exception:
             return []
 

@@ -533,6 +533,9 @@ def presets_to_runtime(config: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, 
                 "--model-option", "du=q4",
                 "--model-option", "ple-io=direct",
             ]
+            strata_dir = preset.get("strata_dir")
+            if strata_dir:
+                args.extend(["--strata-dir", str(strata_dir)])
             if reserve_mib:
                 args.extend(["--strata-arg", "--vram-reserve-mib", "--strata-arg", str(reserve_mib)])
             if preset.get("resident_budget_gib"):
@@ -778,6 +781,7 @@ def preset_to_public(preset: Dict[str, Any], index: int, active_index: int) -> D
             "reasoning_effort": preset.get("reasoning_effort", "medium"),
             "vram_reserve_mib": int(preset.get("vram_reserve_mib", 4096)),
             "resident_budget_gib": int(preset.get("resident_budget_gib", 0)),
+            "strata_dir": preset.get("strata_dir", ""),
             "description": (
                 f"Edge0 Strata / Metal | Контекст: {preset.get('context_size', 32768)} | "
                 f"резерв памяти: {preset.get('vram_reserve_mib', 4096)} MiB"
@@ -946,6 +950,7 @@ def build_preset_record(data: Dict[str, Any]) -> Dict[str, Any]:
             context_size = int(data.get("context_size", 32768))
             reserve_mib = int(data.get("vram_reserve_mib", 4096))
             resident_budget_gib = int(data.get("resident_budget_gib", 0))
+            strata_dir = normalize_path(data.get("strata_dir", ""), allow_empty=True)
             max_tokens = int(data.get("max_tokens", 8192))
             temperature = float(data.get("temperature", 0.6))
             top_p = float(data.get("top_p", 0.95))
@@ -964,6 +969,7 @@ def build_preset_record(data: Dict[str, Any]) -> Dict[str, Any]:
             "context_size": context_size,
             "vram_reserve_mib": reserve_mib,
             "resident_budget_gib": resident_budget_gib,
+            "strata_dir": strata_dir,
             "max_tokens": max_tokens,
             "temperature": temperature,
             "top_p": top_p,

@@ -387,14 +387,14 @@ TOOLS_DEFINITION = [
         "type": "function",
         "function": {
             "name": "read_code",
-            "description": "Read source/text from a known file. CALL before changing code, or when asked to inspect/explain a local file. Use symbols to find functions/classes or line bounds to read a section; defaults to at most 200 lines. For file structure use list_file; for project-wide search use grep_code. Reuse this exact path in edit_code/check_syntax.",
+            "description": "Read source/text from a known file. Without a range, reads files up to 350 lines completely; for larger Python files returns an AST outline, and for other large files returns first 120 and last 80 lines. Use start_line/end_line (1-based, inclusive, max 400 lines) to inspect exact content, or symbols to find definitions. Reuse this exact path in edit_code/check_syntax.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "REQUIRED. Full path to the source file. Do not omit this field."},
-                    "start_line": {"type": "integer", "description": "Starting line number (1-indexed). Strings are accepted and coerced to int.", "default": 1},
+                    "start_line": {"type": "integer", "description": "Optional starting line number (1-indexed). If omitted with end_line, defaults to line 1."},
                     "end_line": {"type": "integer",
-                                 "description": "Ending line number (inclusive). If omitted, reads up to 200 lines. Strings are accepted and coerced to int."},
+                                 "description": "Optional ending line number (inclusive); explicit ranges are limited to 400 lines."},
                     "symbols": {"type": "array", "items": {"type": "string"},
                                 "description": "List of function/class names to search for. Overrides start_line/end_line"}
                 },
