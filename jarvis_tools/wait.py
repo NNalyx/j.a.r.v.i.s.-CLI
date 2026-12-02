@@ -22,7 +22,7 @@ def wait(seconds: float) -> ToolResult:
 
         return ToolResult(True, {
             "waited_seconds": seconds,
-            "message": f"Ожидание {seconds:.1f} сек завершено"
+            "message": f"Waited {seconds:.1f} seconds."
         })
     except Exception as e:
         return ToolResult(False, None, f"Wait error: {str(e)}")

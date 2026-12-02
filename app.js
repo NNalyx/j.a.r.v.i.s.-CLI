@@ -1,9 +1,11 @@
+const phoneMode = Boolean(window.JarvisPhone);
 // === Глобальная защита API-токеном ===
 // Все запросы к /api/* автоматически получают X-API-Token из window.API_TOKEN,
 // который подставляет сервер при отдаче index.html.
 const _originalFetch = window.fetch;
 window.fetch = async function (url, options = {}) {
   if (typeof url === "string" && url.startsWith("/api/") && url !== "/api/health") {
+    if (phoneMode) return window.JarvisPhone.fetch(url, options, currentChatId);
     options = { ...options };
     options.headers = options.headers || {};
     if (typeof options.headers === "object" && !options.headers["X-API-Token"]) {
@@ -397,18 +399,26 @@ const voiceOverlayStatus = document.getElementById("voice-overlay-status");
 const voiceOverlayTranscript = document.getElementById("voice-overlay-transcript");
 const chatList = document.getElementById("chat-list");
 const chatListEmpty = document.getElementById("chat-list-empty");
+const chatActionsMenu = document.getElementById("chat-actions-menu");
 const newChatBtn = document.getElementById("new-chat-btn");
 const settingsToggleBtn = document.getElementById("settings-toggle-btn");
 const settingsCloseBtn = document.getElementById("settings-close-btn");
 const settingsDrawer = document.getElementById("settings-drawer");
 const settingsBackdrop = document.getElementById("settings-backdrop");
-const compactionModeSelect = document.getElementById("compaction-mode-select");
-const compactionSettingsStatus = document.getElementById("compaction-settings-status");
+const settingsTabs = document.getElementById("settings-tabs");
+const settingsTabButtons = Array.from(settingsTabs.querySelectorAll('[role="tab"]'));
+const settingsContent = settingsDrawer.querySelector(".settings-content");
+const settingsMobileLayout = window.matchMedia("(max-width: 600px)");
+const appShell = document.querySelector(".shell");
+let activeSettingsTab = settingsTabs.querySelector('[aria-selected="true"]');
+let settingsOpener = null;
 
-const googleApiKeyInput = document.getElementById("google-api-key-input");
-const webSearchStatusEl = document.getElementById("web-search-status");
-const webSearchSaveBtn = document.getElementById("web-search-save-btn");
-const webSearchClearBtn = document.getElementById("web-search-clear-btn");
+const braveSearchForm = document.getElementById("brave-search-form");
+const braveSearchEnabled = document.getElementById("brave-search-enabled");
+const braveApiKeyInput = document.getElementById("brave-api-key-input");
+const braveSearchStatus = document.getElementById("brave-search-status");
+const braveSearchSaveBtn = document.getElementById("brave-search-save-btn");
+const braveSearchClearBtn = document.getElementById("brave-search-clear-btn");
 
 const nativeTitlebar = document.getElementById("native-titlebar");
 if (nativeTitlebar) {
@@ -489,6 +499,7 @@ const activePlanTitle = document.getElementById("active-plan-title");
 const activePlanList = document.getElementById("active-plan-list");
 const activePlanStepCount = document.getElementById("active-plan-step-count");
 const activePlanProgressFill = document.getElementById("active-plan-progress-fill");
+const chatWorkLight = document.getElementById("chat-work-light");
 
 const TOOL_COLLAPSE_LIMIT = 480;
 let modelsCache = [];
@@ -515,6 +526,7 @@ let liveStatusTimerBaseText = "";
 let contextRefreshTimerId = null;
 let contextRefreshInFlight = false;
 let isGeneratingResponse = false;
+let chatWorkLightTimer = null;
 let stopRequestInFlight = false;
 let isRecordingVoiceMessage = false;
 let voiceMessageStopInFlight = false;
@@ -525,6 +537,12 @@ let localModelsCache = [];
 let currentChatId = null;
 let chatSaveTimerId = null;
 let chatSaveInFlight = false;
+let phoneBusyChat = null;
+let observingSharedRun = false;
+let lastSharedRun = null;
+let phoneSyncInFlight = false;
+let phoneUpdatesFingerprint = "";
+const phoneChatRevisions = new Map();
 let openChatMenuId = null;
 const pendingAutoTitleChatIds = new Set();
 const recentAutoTitleUpdates = new Map();
@@ -594,8 +612,10 @@ function initStreamFollow() {
   }, { passive: true });
 }
 
+let manualCompactionInFlight = false;
+
 function isChatBusy() {
-  return isGeneratingResponse;
+  return isGeneratingResponse || manualCompactionInFlight;
 }
 
 function setSendButtonMode(mode) {
@@ -616,12 +636,32 @@ function setSendButtonMode(mode) {
     : `<svg class="send-btn-arrow" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg>`;
 }
 
+function showChatWorkResult(result) {
+  if (!chatWorkLight) return;
+  // The phone can receive several tool results in one page of events.
+  if (result === "success" && chatWorkLightTimer !== null && chatWorkLight.dataset.result === "error") return;
+  clearTimeout(chatWorkLightTimer);
+  chatWorkLight.dataset.result = result;
+  chatWorkLight.classList.add("is-visible");
+  chatWorkLightTimer = setTimeout(() => {
+    chatWorkLightTimer = null;
+    if (isGeneratingResponse) delete chatWorkLight.dataset.result;
+    else chatWorkLight.classList.remove("is-visible");
+  }, result === "error" ? 3000 : 2200);
+}
+
 function setGeneratingState(nextState, estimatedTokens = 0) {
   isGeneratingResponse = Boolean(nextState);
+  if (chatWorkLight) {
+    if (isGeneratingResponse) {
+      clearTimeout(chatWorkLightTimer);
+      chatWorkLightTimer = null;
+      delete chatWorkLight.dataset.result;
+    }
+    chatWorkLight.classList.toggle("is-visible", isGeneratingResponse || chatWorkLightTimer !== null);
+  }
   document.body.classList.toggle("remote-working", isGeneratingResponse && clientModeWithoutModel && executionTargetSelect?.value === "remote");
   if (!isGeneratingResponse) {
-    liveStatus?.classList.remove("is-compacting");
-    liveStatusProgress?.classList.remove("is-indeterminate");
     stopRequestInFlight = false;
     stopGenerationProgress();
     stopContextRefreshTimer();
@@ -758,7 +798,8 @@ async function requestStopGeneration() {
 
   try {
     const useRemoteModel = clientModeWithoutModel && executionTargetSelect?.value === "remote";
-    await fetch(useRemoteModel ? "/api/remote/chat/stop" : "/api/chat/stop", { method: "POST" });
+    const response = await fetch(useRemoteModel ? "/api/remote/chat/stop" : "/api/chat/stop", { method: "POST" });
+    if (!response.ok) throw new Error((await response.json()).detail || "Ошибка остановки");
   } catch (error) {
     stopRequestInFlight = false;
     if (activity) updateThinkingToggle(activity);
@@ -775,15 +816,100 @@ function autoResizeMessageInput() {
   messageInput.style.height = `${Math.min(messageInput.scrollHeight, 320)}px`;
 }
 
-function setSettingsDrawerOpen(open) {
-  if (!settingsDrawer || !settingsBackdrop) {
+function selectSettingsTab(tab) {
+  if (tab === activeSettingsTab) return;
+  for (const button of settingsTabButtons) {
+    const selected = button === tab;
+    button.tabIndex = selected ? 0 : -1;
+    button.setAttribute("aria-selected", String(selected));
+    document.getElementById(button.getAttribute("aria-controls")).hidden = !selected;
+  }
+  activeSettingsTab = tab;
+  settingsContent.scrollTop = 0;
+}
+
+function setSettingsDrawerOpen(open, { tab = activeSettingsTab, opener = document.activeElement } = {}) {
+  if (open === !settingsDrawer.classList.contains("hidden")) {
+    if (open) {
+      selectSettingsTab(tab);
+      activeSettingsTab.focus();
+    }
     return;
   }
 
+  if (open) {
+    settingsOpener = opener;
+    window.SidebarDrawer?.close();
+    selectSettingsTab(tab);
+  }
   settingsDrawer.classList.toggle("hidden", !open);
   settingsBackdrop.classList.toggle("hidden", !open);
-  settingsDrawer.setAttribute("aria-hidden", open ? "false" : "true");
+  appShell.inert = open;
+  if (open) {
+    settingsContent.scrollTop = 0;
+    activeSettingsTab.focus();
+    if (!phoneMode) {
+      renderToolsList();
+      refreshTelegramAccountStatus();
+      loadSystemPrompts();
+      refreshRemoteState();
+      refreshRemoteDevices();
+    }
+  } else {
+    const mobileMenu = document.getElementById("sidebar-toggle-btn");
+    const fromMobileSidebar = settingsOpener === settingsToggleBtn && !mobileMenu.classList.contains("hidden");
+    (fromMobileSidebar ? mobileMenu : settingsOpener)?.focus();
+    settingsOpener = null;
+  }
 }
+
+function updateSettingsTabOrientation() {
+  settingsTabs.setAttribute("aria-orientation", settingsMobileLayout.matches ? "horizontal" : "vertical");
+}
+
+updateSettingsTabOrientation();
+settingsMobileLayout.addEventListener("change", updateSettingsTabOrientation);
+
+settingsTabs.addEventListener("click", (event) => {
+  const tab = event.target.closest(".settings-tab");
+  if (tab) {
+    selectSettingsTab(tab);
+    tab.focus();
+  }
+});
+
+settingsTabs.addEventListener("keydown", (event) => {
+  const index = settingsTabButtons.indexOf(event.target);
+  if (index < 0) return;
+  const previous = settingsMobileLayout.matches ? "ArrowLeft" : "ArrowUp";
+  const next = settingsMobileLayout.matches ? "ArrowRight" : "ArrowDown";
+  const lastIndex = settingsTabButtons.length - 1;
+  let destination;
+  switch (event.key) {
+    case "Home": destination = 0; break;
+    case "End": destination = lastIndex; break;
+    case previous: destination = index === 0 ? lastIndex : index - 1; break;
+    case next: destination = index === lastIndex ? 0 : index + 1; break;
+    default: return;
+  }
+  event.preventDefault();
+  const tab = settingsTabButtons[destination];
+  selectSettingsTab(tab);
+  tab.focus();
+});
+
+settingsDrawer.addEventListener("keydown", (event) => {
+  if (event.key !== "Tab") return;
+  const targets = Array.from(settingsDrawer.querySelectorAll(
+    'button, input, select, summary, a[href], [tabindex]',
+  )).filter((element) => element.tabIndex >= 0 && !element.disabled && element.getClientRects().length);
+  const first = targets[0];
+  const last = targets.at(-1);
+  if (event.shiftKey ? event.target === first : event.target === last) {
+    event.preventDefault();
+    (event.shiftKey ? last : first)?.focus();
+  }
+});
 
 function setVoiceOverlayVisible(visible) {
   if (!voiceOverlay) {
@@ -849,6 +975,7 @@ function setTelegramSetupModalOpen(open) {
   }
   telegramSetupModal.classList.toggle("hidden", !open);
   telegramSetupModal.setAttribute("aria-hidden", open ? "false" : "true");
+  settingsDrawer.inert = open;
   if (open) {
     showTelegramSetupStep("credentials");
     if (telegramSetupForm) {
@@ -866,6 +993,9 @@ function setTelegramSetupModalOpen(open) {
         el.textContent = "";
       }
     });
+    telegramApiIdInput?.focus();
+  } else if (!settingsDrawer.classList.contains("hidden")) {
+    (telegramAccountSetupBtn?.disabled ? activeSettingsTab : telegramAccountSetupBtn)?.focus();
   }
 }
 
@@ -1539,13 +1669,11 @@ function formatContextTitle(data) {
   const format = (value) => new Intl.NumberFormat("ru-RU").format(value);
   const source = String(data.source || "");
   const accuracy = !data.exact
-    ? "Активная модель пока не вернула точный подсчёт токенов"
+    ? "Приблизительный подсчёт токенов"
     : source.startsWith("server_apply_template") || source === "edge0_count_tokens"
       ? "Точный подсчёт по шаблону и токенизатору активной модели"
       : "Фактический размер промпта по данным активной модели";
-  return data.exact
-    ? `${accuracy}. Занято: ${format(used)} из ${format(capacity)} токенов. Свободно: ${format(free)}.`
-    : `${accuracy}.`;
+  return `${accuracy}. Занято: ${format(used)} из ${format(capacity)} токенов. Свободно: ${format(free)}.`;
 }
 
 function updateContextIndicator(data) {
@@ -1559,7 +1687,7 @@ function updateContextIndicator(data) {
   const percent = Math.max(0, Math.min((used / capacity) * 100, 100));
 
   contextIndicator.style.setProperty("--context-fill", `${percent}%`);
-  contextIndicatorText.textContent = data.exact ? `${Math.round(percent)}%` : "ctx";
+  contextIndicatorText.textContent = `${data.exact ? "" : "≈"}${Math.round(percent)}%`;
   contextIndicator.classList.toggle("is-estimated", !data.exact);
   contextIndicator.title = formatContextTitle({
     used,
@@ -1766,7 +1894,7 @@ function renderChatList() {
       >
         <span class="chat-list-title">
           <span class="chat-list-text">${escapeHtml((chat.title || "").trim() || summarizeChatPreview(chat.preview))}</span>
-          ${pendingAutoTitleChatIds.has(chat.id) ? '<span class="chat-title-spinner" aria-hidden="true"></span>' : ""}
+          ${(pendingAutoTitleChatIds.has(chat.id) || phoneBusyChat === chat.id) ? '<span class="chat-title-spinner" aria-hidden="true"></span>' : ""}
         </span>
         <span class="chat-list-meta">${escapeHtml(formatRelativeChatTime(chat.last_message_at || chat.updated_at))}</span>
       </button>
@@ -1775,59 +1903,30 @@ function renderChatList() {
           type="button"
           class="chat-menu-trigger"
           data-chat-menu-trigger="${chat.id}"
+          aria-controls="chat-actions-menu"
+          aria-expanded="${openChatMenuId === chat.id}"
           aria-label="Действия для чата ${escapeHtml(chat.title || "Новый чат")}"
-        >...</button>
-        <div class="chat-menu ${openChatMenuId === chat.id ? "" : "hidden"}" data-chat-menu="${chat.id}">
-          <button type="button" class="chat-menu-item" data-chat-action="summarize" data-chat-id="${chat.id}">Сжать контекст</button>
-          <button type="button" class="chat-menu-item" data-chat-action="rename" data-chat-id="${chat.id}">Переименовать</button>
-          <button type="button" class="chat-menu-item danger" data-chat-action="delete" data-chat-id="${chat.id}">Удалить</button>
-        </div>
+        ><svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/></svg></button>
       </div>
     </div>
   `).join("");
 
   chatListEmpty.classList.toggle("hidden", sortedChats.length > 0);
-  requestAnimationFrame(positionOpenChatMenu);
+  positionOpenChatMenu();
 }
 
 function positionOpenChatMenu() {
-  if (!chatList || !openChatMenuId) {
-    return;
-  }
+  const trigger = openChatMenuId && chatList.querySelector(`[data-chat-menu-trigger="${CSS.escape(openChatMenuId)}"]`);
+  chatActionsMenu.classList.toggle("hidden", !trigger);
+  if (!trigger) return;
 
-  const menu = Array.from(chatList.querySelectorAll("[data-chat-menu]"))
-    .find((node) => node.getAttribute("data-chat-menu") === openChatMenuId);
-  if (!menu || menu.classList.contains("hidden")) {
-    return;
-  }
-
-  const trigger = chatList.querySelector(`[data-chat-menu-trigger="${openChatMenuId}"]`);
-  if (!trigger) {
-    return;
-  }
-
-  const triggerRect = trigger.getBoundingClientRect();
-  const viewportGap = 10;
-  menu.classList.remove("open-up");
-  menu.style.left = "auto";
-  menu.style.right = `${Math.max(viewportGap, window.innerWidth - triggerRect.right)}px`;
-  menu.style.top = `${triggerRect.bottom + 8}px`;
-  menu.style.bottom = "auto";
-
-  const menuRect = menu.getBoundingClientRect();
-  const overflowBottom = menuRect.bottom - window.innerHeight + viewportGap;
-
-  if (overflowBottom > 0) {
-    menu.classList.add("open-up");
-    menu.style.top = "auto";
-    menu.style.bottom = `${Math.max(viewportGap, window.innerHeight - triggerRect.top + 8)}px`;
-  }
-
-  const positionedRect = menu.getBoundingClientRect();
-  if (positionedRect.left < viewportGap) {
-    menu.style.left = `${viewportGap}px`;
-    menu.style.right = "auto";
-  }
+  const rect = trigger.getBoundingClientRect();
+  const gap = 8;
+  const width = chatActionsMenu.offsetWidth;
+  const height = chatActionsMenu.offsetHeight;
+  const below = rect.bottom + gap + height <= innerHeight - gap;
+  chatActionsMenu.style.left = `${Math.max(gap, Math.min(rect.right - width, innerWidth - width - gap))}px`;
+  chatActionsMenu.style.top = `${Math.max(gap, below ? rect.bottom + gap : rect.top - gap - height)}px`;
 }
 
 function upsertChatSummary(chat) {
@@ -1863,6 +1962,9 @@ async function loadChats() {
 }
 
 function clearChatLog() {
+  for (const link of chatLog.querySelectorAll(".chat-attachment a[href^='blob:']")) {
+    URL.revokeObjectURL(link.href);
+  }
   thinkingStates.clear();
   chatLog.innerHTML = "";
   syncEmptyChatState();
@@ -1897,6 +1999,9 @@ function serializeThinkingState(state) {
 function captureChatUiState() {
   const articles = Array.from(chatLog.querySelectorAll(".message"));
   return articles.map((article) => {
+    if (article.classList.contains("context-compaction")) {
+      return { role: "compaction", outcome: article.dataset.outcome, detail: article.dataset.detail };
+    }
     if (article.classList.contains("thinking")) {
       const thinkingStateId = article.dataset.thinkingStateId;
       const thinkingState = thinkingStateId ? thinkingStates.get(thinkingStateId) : null;
@@ -1939,18 +2044,20 @@ function captureChatUiState() {
       role,
       body: String(bodyNode?.dataset?.rawText || ""),
       images,
+      ...(article.dataset.attachments ? { attachments: JSON.parse(article.dataset.attachments) } : {}),
       ...(changeReview ? { change_review: changeReview } : {}),
     };
   });
 }
 
 async function persistCurrentChatState({ immediate = false } = {}) {
-  if (!currentChatId || chatSaveInFlight) {
+  if (phoneMode || observingSharedRun || !currentChatId || chatSaveInFlight) {
     return;
   }
 
   const save = async () => {
     chatSaveInFlight = true;
+    const savingChatId = currentChatId;
     try {
       const uiMessages = captureChatUiState();
       const previousTitle = currentChatId
@@ -1961,11 +2068,12 @@ async function persistCurrentChatState({ immediate = false } = {}) {
         pendingAutoTitleChatIds.add(currentChatId);
         renderChatList();
       }
-      const response = await fetch(`/api/chats/${encodeURIComponent(currentChatId)}/state`, {
+      const response = await fetch(`/api/chats/${encodeURIComponent(savingChatId)}/state`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           ui_messages: uiMessages,
+          phone_revision: phoneChatRevisions.get(savingChatId) || null,
         }),
       });
       const data = await response.json();
@@ -2083,10 +2191,47 @@ function renderChangeReviewButton(article, review) {
   else article.append(card);
 }
 
+const compactionLabels = {
+  algorithmic: "Сокращаю контекст",
+  briefing: "Готовлю краткую выжимку",
+  briefingDecode: "Пишу выжимку",
+  done: "Контекст сжат",
+  algorithm: "Контекст сжат алгоритмически",
+  error: "Сжать контекст не удалось",
+  interrupted: "Сжатие прервано",
+};
+
+function updateCompactionMarker(marker, outcome, detail = "") {
+  marker.dataset.outcome = outcome;
+  marker.dataset.detail = detail;
+  marker.title = detail;
+  const label = marker.querySelector(".compaction-label");
+  const title = compactionLabels[outcome] || compactionLabels.interrupted;
+  if (label.textContent !== title) label.textContent = title;
+  const counter = marker.querySelector(".compaction-detail");
+  if (counter.textContent !== detail) counter.textContent = detail;
+}
+
+function createCompactionMarker(outcome, detail, before = null) {
+  const marker = document.createElement("div");
+  marker.className = "message context-compaction";
+  marker.setAttribute("role", "status");
+  marker.innerHTML = '<span class="compaction-label"></span><span class="compaction-detail" aria-live="off"></span><span class="compaction-track" aria-hidden="true"></span>';
+  updateCompactionMarker(marker, outcome, detail);
+  chatLog.insertBefore(marker, before);
+  scrollToBottomIfFollowing();
+  return marker;
+}
+
 function restoreChatUiState(messages = []) {
   clearChatLog();
   for (const entry of messages) {
     if (!entry || typeof entry !== "object") {
+      continue;
+    }
+
+    if (entry.role === "compaction") {
+      createCompactionMarker(entry.outcome, entry.detail);
       continue;
     }
 
@@ -2095,7 +2240,9 @@ function restoreChatUiState(messages = []) {
       continue;
     }
 
-    createMessage(entry.role || "system", entry.body || entry.content || entry.text || "", { images: entry.images || [], changeReview: entry.change_review || null });
+    createMessage(entry.role || "system", entry.body || entry.content || entry.text || "", {
+      images: entry.images || [], changeReview: entry.change_review || null, attachments: entry.attachments,
+    });
   }
   syncEmptyChatState();
 }
@@ -2134,6 +2281,7 @@ async function openChat(chatId) {
     }
 
     currentChatId = chatId;
+    phoneChatRevisions.set(chatId, data.chat?.phone_revision || null);
     openChatMenuId = null;
     restoreChatUiState(data.chat?.ui_messages || []);
     upsertChatSummary(data.chat);
@@ -2152,11 +2300,53 @@ async function openChat(chatId) {
   }
 
   await refreshContext();
+  if (phoneMode) await refreshActivePlan();
+}
+
+const actionDialog = document.getElementById("action-dialog");
+
+function askAction({ title, description = "", initialValue, choices = [], confirmLabel = "Подтвердить", danger = false }) {
+  if (actionDialog.open) return Promise.resolve(null);
+  const input = document.getElementById("action-dialog-input");
+  const descriptionNode = document.getElementById("action-dialog-description");
+  const submit = document.getElementById("action-dialog-submit");
+  const options = document.getElementById("action-dialog-choices");
+  document.getElementById("action-dialog-title").textContent = title;
+  descriptionNode.textContent = description;
+  descriptionNode.hidden = !description;
+  input.hidden = initialValue === undefined;
+  input.required = !input.hidden;
+  input.value = initialValue ?? "";
+  submit.textContent = confirmLabel;
+  submit.hidden = choices.length > 0;
+  submit.classList.toggle("is-danger", danger);
+  options.replaceChildren(...choices.map(({ value, label }) => {
+    const button = document.createElement("button");
+    button.type = "submit";
+    button.className = "surface-action";
+    button.value = value;
+    button.textContent = label;
+    return button;
+  }));
+  return new Promise((resolve) => {
+    actionDialog.returnValue = "";
+    actionDialog.addEventListener("close", () => {
+      const result = actionDialog.returnValue;
+      resolve((result === "confirm" && !input.hidden ? input.value.trim() : result) || null);
+    }, { once: true });
+    actionDialog.showModal();
+    if (!input.hidden) {
+      input.focus();
+      input.select();
+    } else {
+      (options.firstElementChild || actionDialog.querySelector('[value=""]')).focus();
+    }
+  });
 }
 
 async function renameChat(chatId) {
   const current = chatsCache.find((chat) => chat.id === chatId);
-  const nextTitle = window.prompt("Новое название чата", current?.title || "Новый чат");
+  const nextTitle = await askAction({ title: "Переименовать чат", initialValue: current?.title || "Новый чат", confirmLabel: "Сохранить" });
   if (nextTitle == null) {
     return;
   }
@@ -2182,16 +2372,20 @@ async function summarizeChat(chatId) {
   }
 
   const current = chatsCache.find((chat) => chat.id === chatId);
-  const choice = window.prompt(
-    `Сжать контекст чата "${current?.title || "Новый чат"}"? Выберите режим:\n1 — Smart, без модели\n2 — Классическое сжатие активной моделью`,
-    "1"
-  );
-  if (choice == null || !["1", "2", "smart", "llm"].includes(choice.trim().toLowerCase())) {
-    return;
-  }
-  const mode = ["2", "llm"].includes(choice.trim().toLowerCase()) ? "llm" : "smart";
+  const mode = await askAction({
+    title: "Сжать контекст",
+    description: current?.title || "Новый чат",
+    choices: [
+      { value: "smart", label: "Алгоритмически" },
+      { value: "llm", label: "Активной моделью" },
+    ],
+  });
+  if (!mode || isChatBusy()) return;
 
-  setLiveStatus(mode === "llm" ? "Сжимаю контекст через активную модель..." : "Компактно сжимаю историю...", true);
+  manualCompactionInFlight = true;
+  const marker = chatId === currentChatId
+    ? createCompactionMarker(mode === "llm" ? "briefing" : "algorithmic")
+    : null;
   try {
     const response = await fetch(`/api/chats/${encodeURIComponent(chatId)}/summarize`, {
       method: "POST",
@@ -2202,50 +2396,22 @@ async function summarizeChat(chatId) {
     if (!response.ok || !data.ok) {
       throw new Error(data.detail || "Не удалось сжать контекст");
     }
-
-    openChatMenuId = null;
     upsertChatSummary(data.chat);
-    await openChat(chatId);
-    await refreshContext();
-    setLiveStatus("Контекст сжат", false);
-  } catch (error) {
-    setLiveStatus(`Ошибка сжатия контекста: ${error.message}`, false);
-  }
-}
-
-async function loadCompactionSettings() {
-  if (!compactionModeSelect) return;
-  try {
-    const response = await fetch("/api/settings/compaction");
-    const data = await response.json();
-    if (!response.ok || !data.ok) throw new Error(data.detail || "Не удалось загрузить настройку");
-    compactionModeSelect.value = data.mode === "llm" ? "llm" : "smart";
-  } catch (error) {
-    if (compactionSettingsStatus) compactionSettingsStatus.textContent = error.message;
-  }
-}
-
-if (compactionModeSelect) {
-  compactionModeSelect.addEventListener("change", async () => {
-    if (compactionSettingsStatus) compactionSettingsStatus.textContent = "Сохраняю…";
-    try {
-      const response = await fetch("/api/settings/compaction", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode: compactionModeSelect.value }),
-      });
-      const data = await response.json();
-      if (!response.ok || !data.ok) throw new Error(data.detail || "Не удалось сохранить режим");
-      if (compactionSettingsStatus) compactionSettingsStatus.textContent = "Сохранено";
-    } catch (error) {
-      if (compactionSettingsStatus) compactionSettingsStatus.textContent = error.message;
+    if (marker) {
+      updateCompactionMarker(marker, data.mode === "llm" ? "done" : "algorithm");
+      await refreshContext();
     }
-  });
-  loadCompactionSettings();
+  } catch (error) {
+    if (marker) updateCompactionMarker(marker, "error", error.message);
+    else setLiveStatus(error.message, false);
+  } finally {
+    manualCompactionInFlight = false;
+  }
 }
 
 async function deleteChat(chatId) {
   const current = chatsCache.find((chat) => chat.id === chatId);
-  const ok = window.confirm(`Удалить чат "${current?.title || "Новый чат"}"?`);
+  const ok = await askAction({ title: "Удалить чат?", description: current?.title, confirmLabel: "Удалить", danger: true });
   if (!ok) {
     return;
   }
@@ -2507,7 +2673,11 @@ function createMessage(role, body = "", options = {}) {
     toggle.setAttribute("aria-controls", `${stateId}-details`);
     toggle.innerHTML = `
       <span class="thinking-activity-icon" aria-hidden="true"></span>
-      <span class="thinking-activity-text">Обрабатываю контекст</span>
+      <span class="thinking-activity-caption">
+        <span class="thinking-activity-text">Обрабатываю контекст</span>
+        <span class="thinking-activity-previous" aria-hidden="true"></span>
+        <span class="thinking-activity-wipe" aria-hidden="true"></span>
+      </span>
       <span class="timeline-count" hidden></span>
       <svg class="thinking-chevron" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg>
     `;
@@ -2520,6 +2690,10 @@ function createMessage(role, body = "", options = {}) {
     details.appendChild(content);
     bodyNode.append(toggle, details);
 
+    toggle.querySelector(".thinking-activity-wipe").addEventListener("animationend", () => {
+      toggle.querySelector(".thinking-activity-caption").classList.remove("is-changing");
+      toggle.querySelector(".thinking-activity-previous").textContent = "";
+    });
     toggle.addEventListener("click", () => {
       const state = thinkingStates.get(stateId);
       if (!state?.timeline.length) return;
@@ -2542,6 +2716,8 @@ function createMessage(role, body = "", options = {}) {
       lastEventKind: "thinking",
       stepTokens: 0,
       stepTokensExact: false,
+      promptProgress: null,
+      statusKey: "Обрабатываю контекст",
       expandedRows: new Set(),
       detailsNode: details,
       contentNode: content,
@@ -2558,6 +2734,7 @@ function createMessage(role, body = "", options = {}) {
   }
 
   setMessageBody(bodyNode, body, options);
+  if (role === "assistant") renderChatAttachments(article, options.attachments);
   if (role === "assistant" && options.changeReview) {
     renderChangeReviewButton(article, options.changeReview);
   }
@@ -2565,6 +2742,79 @@ function createMessage(role, body = "", options = {}) {
   syncEmptyChatState();
   scrollToBottomIfFollowing();
   return { article, bodyNode, roleNode };
+}
+
+function renderChatAttachments(article, attachments) {
+  if (!Array.isArray(attachments) || !attachments.length || !currentChatId || article.dataset.attachments) return;
+  const chat = currentChatId;
+  article.dataset.attachments = JSON.stringify(attachments);
+  const list = document.createElement("div");
+  list.className = "chat-attachments";
+  for (const { id, name, size, mime } of attachments) {
+    const path = `/api/chats/${encodeURIComponent(chat)}/attachments/${encodeURIComponent(id)}`;
+    const isImage = ["image/jpeg", "image/png", "image/gif", "image/webp", "image/avif"].includes(mime);
+    const nativeOpen = !phoneMode && Boolean(window.pywebview);
+    const card = document.createElement("div");
+    card.className = "chat-attachment";
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "ghost chat-attachment-button";
+    button.textContent = name;
+    button.title = nativeOpen ? "Открыть файл" : isImage ? "Показать изображение" : "Подготовить файл к скачиванию";
+    const status = document.createElement("span");
+    status.className = "chat-attachment-status";
+    status.setAttribute("role", "status");
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      status.textContent = nativeOpen ? "Открываю…" : "Загружаю…";
+      try {
+        if (nativeOpen) {
+          const response = await fetch(path + "/open", { method: "POST" });
+          if (!response.ok) throw new Error("Не удалось открыть файл.");
+          status.textContent = "";
+          return;
+        }
+        const parts = [];
+        let offset = 0;
+        let received = 0;
+        do {
+          const response = await fetch(`${path}?offset=${offset}`);
+          if (!response.ok) throw new Error("Вложение недоступно.");
+          const chunk = await response.json();
+          const bytes = Uint8Array.from(atob(chunk.data), char => char.charCodeAt(0));
+          parts.push(bytes);
+          received += bytes.length;
+          offset = chunk.next;
+          if (received > size || (offset !== null && offset !== received)) throw new Error("Ошибка загрузки файла.");
+          if (size) status.textContent = `Загружаю… ${Math.min(100, Math.round(received / size * 100))}%`;
+        } while (offset !== null && received < size && card.isConnected);
+        if (!card.isConnected) return;
+        if (received !== size) throw new Error("Не удалось загрузить файл целиком.");
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(new Blob(parts, { type: isImage ? mime : "application/octet-stream" }));
+        link.download = name;
+        link.className = "chat-attachment-download";
+        link.textContent = "Скачать";
+        if (isImage) {
+          const preview = document.createElement("img");
+          preview.src = link.href;
+          preview.alt = name;
+          card.append(preview);
+        }
+        card.append(link);
+        button.replaceWith(document.createTextNode(name));
+        status.textContent = "";
+        scrollToBottomIfFollowing();
+      } catch (error) {
+        status.textContent = error.message || "Не удалось загрузить файл.";
+      } finally {
+        button.disabled = false;
+      }
+    });
+    card.append(button, status);
+    list.append(card);
+  }
+  article.append(list);
 }
 
 function addMessage(role, body, options = {}) {
@@ -3161,10 +3411,12 @@ function renderMathExpression(source) {
 }
 
 function renderInlineMathSegments(text, tokenStore) {
-  return text.replace(/\$\$([\s\S]+?)\$\$|\$([^$\n]+?)\$/g, (_, blockMath, inlineMath) => {
-    const mathSource = blockMath ?? inlineMath ?? "";
-    const className = blockMath != null ? "math-block" : "math-inline";
-    return tokenStore.stash(`<span class="${className}">${renderMathExpression(mathSource)}</span>`);
+  const delimiters = /\\\[([^\n]+?)\\\]|\\\(([^\n]+?)\\\)|(?<![\\$])\$\$([^$\n]+?)\$\$(?!\$)|(?<![\\$])\$(?![\s$])([^$\n]+?)(?<!\s)\$(?![\d$])/g;
+  return text.replace(delimiters, (match, latexBlock, latexInline, dollarBlock, dollarInline) => {
+    const source = latexBlock ?? latexInline ?? dollarBlock ?? dollarInline;
+    if (!source.trim() || /@@JARVIS_TOKEN_\d+@@/.test(source)) return match;
+    const className = latexBlock != null || dollarBlock != null ? "math-block" : "math-inline";
+    return tokenStore.stash(`<span class="${className}">${renderMathExpression(source)}</span>`);
   });
 }
 
@@ -3179,33 +3431,11 @@ function normalizeLooseLatexText(text) {
     .replace(/\\([()])/g, "$1");
 }
 
-function isStandaloneMathLine(text) {
-  const raw = String(text || "").trim();
-  if (!raw || raw.length < 3) {
-    return false;
-  }
-
-  const normalized = normalizeLooseLatexText(raw);
-  const longWordCount = (normalized.match(/[A-Za-zА-Яа-яЁё]{4,}/g) || []).length;
-  const mathMarkerPattern = /\\[A-Za-z]+|[_^]|=|[0-9]\s*[+\-*/=]|[+\-*/]\s*[0-9(]|≈|≤|≥|≠|±|×|·/;
-
-  if (!mathMarkerPattern.test(raw)) {
-    return false;
-  }
-
-  if (longWordCount > 2) {
-    return false;
-  }
-
-  return true;
-}
-
 function renderInline(text) {
   const tokenStore = createTokenStore();
-  let html = normalizeLooseLatexText(text).replace(/---/g, "—");
-
+  let html = text.replace(/`([^`]+)`/g, (_, code) => tokenStore.stash(`<code>${escapeHtml(code)}</code>`));
   html = renderInlineMathSegments(html, tokenStore);
-  html = html.replace(/`([^`]+)`/g, (_, code) => tokenStore.stash(`<code>${escapeHtml(code)}</code>`));
+  html = normalizeLooseLatexText(html).replace(/---/g, "—");
   html = escapeHtml(html);
   html = applyInlineFormatting(html);
 
@@ -3251,12 +3481,8 @@ function renderRichText(text) {
   const lines = normalized.split("\n");
   let html = "";
   let inList = false;
-  let inMathBlock = false;
-  let mathBlockLines = [];
-
-  for (const rawLine of lines) {
-    const line = rawLine.trimEnd();
-    const trimmed = line.trim();
+  for (let index = 0; index < lines.length; index++) {
+    const trimmed = lines[index].trim();
 
     const codeMatch = trimmed.match(/^§§CODE_BLOCK_(\d+)§§$/);
     if (codeMatch) {
@@ -3264,35 +3490,29 @@ function renderRichText(text) {
         html += "</ul>";
         inList = false;
       }
-      if (inMathBlock) {
-        html += `<div class="math-display">${renderMathExpression(mathBlockLines.join(" "))}</div>`;
-        mathBlockLines = [];
-        inMathBlock = false;
-      }
       html += renderCodeBlock(codeBlocks[Number(codeMatch[1])]);
       continue;
     }
 
-    if (trimmed === "$$") {
+    const displayMath = trimmed.match(/^\$\$([^$]+)\$\$$|^\\\[(.+)\\\]$/);
+    let formula = displayMath?.[1] ?? displayMath?.[2];
+    if (trimmed === "$$" || trimmed === "\\[") {
+      const closing = trimmed === "$$" ? "$$" : "\\]";
+      let end = index + 1;
+      while (end < lines.length && lines[end].trim() !== closing && !/^§§CODE_BLOCK_\d+§§$/.test(lines[end].trim())) {
+        end++;
+      }
+      if (lines[end]?.trim() === closing) {
+        formula = lines.slice(index + 1, end).join(" ");
+        index = end;
+      }
+    }
+    if (formula?.trim()) {
       if (inList) {
         html += "</ul>";
         inList = false;
       }
-
-      if (inMathBlock) {
-        html += `<div class="math-display">${renderMathExpression(mathBlockLines.join(" "))}</div>`;
-        mathBlockLines = [];
-        inMathBlock = false;
-      } else {
-        inMathBlock = true;
-      }
-      continue;
-    }
-
-    if (inMathBlock) {
-      if (trimmed) {
-        mathBlockLines.push(trimmed);
-      }
+      html += `<div class="math-display">${renderMathExpression(formula)}</div>`;
       continue;
     }
 
@@ -3301,24 +3521,6 @@ function renderRichText(text) {
         html += "</ul>";
         inList = false;
       }
-      continue;
-    }
-
-    if (trimmed.startsWith("$$") && trimmed.endsWith("$$") && trimmed.length > 4) {
-      if (inList) {
-        html += "</ul>";
-        inList = false;
-      }
-      html += `<div class="math-display">${renderMathExpression(trimmed.slice(2, -2))}</div>`;
-      continue;
-    }
-
-    if (isStandaloneMathLine(trimmed)) {
-      if (inList) {
-        html += "</ul>";
-        inList = false;
-      }
-      html += `<div class="math-display">${renderMathExpression(trimmed)}</div>`;
       continue;
     }
 
@@ -3377,10 +3579,6 @@ function renderRichText(text) {
 
   if (inList) {
     html += "</ul>";
-  }
-
-  if (inMathBlock && mathBlockLines.length) {
-    html += `<div class="math-display">${renderMathExpression(mathBlockLines.join(" "))}</div>`;
   }
 
   return html || "<p></p>";
@@ -3721,7 +3919,20 @@ function updateThinkingToggle(state) {
     ? stopRequestInFlight ? "Останавливаю генерацию" : state.activityLabel
     : hasDetails ? "Ход работы" : "Генерация завершена";
   const activity = toggle.querySelector(".thinking-activity-text");
-  if (activity.textContent !== label) activity.textContent = label;
+  const statusKey = active ? label : "done";
+  const statusChanged = state.statusKey !== statusKey;
+  state.statusKey = statusKey;
+  const progress = active && !stopRequestInFlight && state.mode === "prefill" ? state.promptProgress : null;
+  const compactPrefill = progress?.processed != null && matchMedia("(max-width: 420px)").matches;
+  const percentText = progress?.percent != null ? ` · ${progress.percent}%` : "";
+  const displayLabel = (compactPrefill ? "Контекст" : label) + percentText;
+  const caption = activity.parentElement;
+  if (statusChanged && !caption.classList.contains("is-changing") &&
+      !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    caption.querySelector(".thinking-activity-previous").textContent = activity.textContent;
+    caption.classList.add("is-changing");
+  }
+  if (activity.textContent !== displayLabel) activity.textContent = displayLabel;
 
   const icon = !active ? "check" : state.activeToolName ? getToolActivityMeta(state.activeToolName).icon : "brain";
   if (toggle.dataset.icon !== icon) {
@@ -3730,13 +3941,23 @@ function updateThinkingToggle(state) {
   }
 
   const count = toggle.querySelector(".timeline-count");
-  count.hidden = !state.stepTokens || state.expanded;
-  count.textContent = state.stepTokens
+  const processed = progress?.processed;
+  const promptCount = processed != null
+    ? tokenCountFormat.format(processed) + (progress.total ? "/" + tokenCountFormat.format(progress.total) : "") + " ток."
+    : "";
+  const generatedCount = state.stepTokens
     ? (state.stepTokensExact ? "" : "≈") + tokenCountFormat.format(state.stepTokens) + " ток."
     : "";
-  count.title = state.stepTokensExact
-    ? "Токены, сгенерированные моделью за последний шаг"
-    : "Оценка токенов по тексту текущего шага";
+  const countText = promptCount || (state.mode !== "prefill" || !active ? generatedCount : "");
+  count.hidden = !countText || (state.expanded && !promptCount);
+  if (count.textContent !== countText) count.textContent = countText;
+  count.title = promptCount
+    ? progress.cached > 0
+      ? `Токены контекста · из кеша: ${tokenCountFormat.format(progress.cached)}`
+      : "Обработанные токены контекста"
+    : state.stepTokensExact
+      ? "Токены, сгенерированные моделью за последний шаг"
+      : "Оценка токенов по тексту текущего шага";
 }
 
 function ensureThoughtTimelineEntry(state) {
@@ -3768,7 +3989,7 @@ function syncThoughtTimeline(state, content) {
   entry.content = state.buffer;
   const now = performance.now();
   if (now - (entry.summaryUpdatedAt ?? -Infinity) >= thoughtSummaryInterval) {
-    entry.summary = makeTimelinePreview(entry.content);
+    updateThoughtSummary(entry);
     entry.summaryUpdatedAt = now;
   }
   state.activityLabel = entry.summary || "Обдумываю следующий шаг";
@@ -3794,7 +4015,7 @@ function completeThoughtTimelineEntry(state) {
   if (!entry || entry.completed) return;
 
   entry.completed = true;
-  entry.summary = makeTimelinePreview(entry.content, true) || entry.summary;
+  updateThoughtSummary(entry, true);
   state.thoughtCount += 1;
   if (state.expanded) renderThinkingTimeline(state);
 }
@@ -4001,44 +4222,75 @@ function getTimelineRowStatus(entry) {
   };
 }
 
-function makeTimelinePreview(content, completed = false) {
-  const source = String(content || "").slice(-1600)
-    .replace(/\x60{3}[\s\S]*?(?:\x60{3}|$)/g, " фрагмент кода ")
-    .replace(/<\/?[\w:-]+(?:\s[^<>]*)?>/g, " ");
-  const lines = source.split(/(?:\r?\n)+|(?<=[.!?])\s+/);
-  for (let index = lines.length - 1; index >= 0; index -= 1) {
-    let line = lines[index]
-      .replace(/^[\s#>*-]+/, "")
-      .replace(/[\x60*_]+/g, "")
-      .replace(/\s+/g, " ")
-      .trim();
-    if (!completed && line.length < 28) continue;
-    line = line
-      .replace(/^(?:(?:сначала|теперь|сейчас|итак)[,:\s]+)+/i, "")
-      .replace(/^(?:мне нужно|нужно|стоит|надо|я собираюсь|давайте)\s+/i, "")
-      .replace(/^(?:черновик|анализ|план|reasoning|analysis)\s*:\s*/i, "");
-    if (line.length < 12 || !/[\p{L}]{3}/u.test(line)) continue;
+const thoughtActions = [
+  ["check", /^(?:провер(?:ить|ю|яю|яем)|(?:double-)?check|verify|validate|confirm)\s+/i, "Проверяю"],
+  ["find", /^(?:найти|найду|поищу|ищу|find|search for|look for|locate)\s+/i, "Ищу"],
+  ["read", /^(?:прочитать|прочитаю|посмотреть|посмотрю|изучить|изучаю|разобрать|read|inspect|review|examine|look at)\s+/i, "Изучаю"],
+  ["add", /^(?:внести|добавить|добавлю|добавляю|add|implement|introduce)\s+/i, "Добавляю"],
+  ["fix", /^(?:исправить|исправлю|исправляю|обновить|обновлю|изменить|изменю|fix|update|change|adjust|replace)\s+/i, "Правлю"],
+  ["compare", /^(?:сравнить|сравню|сравниваю|compare|evaluate)\s+/i, "Сравниваю"],
+  ["run", /^(?:запустить|запущу|запускаю|run|test|execute|reproduce)\s+/i, "Запускаю"],
+  ["prepare", /^(?:подготовить|подготовлю|подготавливаю|собрать|составить|prepare|build|collect|draft)\s+/i, "Готовлю"],
+];
+const thoughtTopicShift = /^(?:(?:сначала|теперь|далее|следом|затем|перехожу к|next|now|then|first|moving on to)[,:\s]+)+/i;
+const thoughtIntent = /^(?:(?:мне нужно|нужно|стоит|надо|я собираюсь|давайте|let me|i need to|i should|i will|i'll|we should|we need to)\s+)+/i;
+const thoughtFiller = /^(?:(?:котор\p{L}*)|это|этот|эту|эти|того|такой|данные|просто|нужно|ещё|еще|раз|заново|the|this|that|with|for|and|how|whether|from|into|again)$/iu;
 
-    const actions = [
-      [/^(?:проверить|проверю|проверяем)\s+/i, "Проверяю "],
-      [/^(?:найти|поищу|найду)\s+/i, "Ищу "],
-      [/^(?:прочитать|посмотреть|посмотрю|изучить)\s+/i, "Изучаю "],
-      [/^(?:внести|добавить|добавлю)\s+/i, "Добавляю "],
-      [/^(?:исправить|исправлю)\s+/i, "Исправляю "],
-      [/^(?:сравнить|сравню)\s+/i, "Сравниваю "],
-      [/^(?:запустить|запущу)\s+/i, "Запускаю "],
-      [/^(?:подготовить|подготовлю|собрать)\s+/i, "Готовлю "],
-      [/^(?:let me|i need to|i should|i will|i'll|we should|we need to)\s+/i, ""],
-    ];
-    for (const [pattern, replacement] of actions) {
-      if (pattern.test(line)) {
-        line = line.replace(pattern, replacement);
-        break;
+function thoughtTopic(subject) {
+  return (subject.toLowerCase().match(/[\p{L}\p{N}]+(?:[_.-][\p{L}\p{N}]+)*/gu) || [])
+    .filter((word) => word.length > 2 && !thoughtFiller.test(word))
+    .map((word) => /[а-яё]/i.test(word) && word.length > 5 ? word.slice(0, -2) : word);
+}
+
+function relatedThoughtTopics(left, right) {
+  return left.some((word) => right.includes(word));
+}
+
+function updateThoughtSummary(entry, completed = false) {
+  const content = String(entry.content || "");
+  // Retain a bounded tail of unprocessed text and wait for sentence boundaries.
+  const cursor = entry.summaryCursor || 0;
+  const start = Math.max(cursor, content.length - 2400);
+  const clipped = start > cursor;
+  const sentences = /[^\n]+?(?:[.!?]+(?=\s|$)|(?=\r?\n)|$)/g;
+  const tail = content.slice(start);
+  for (const match of tail.matchAll(sentences)) {
+    const end = match.index + match[0].length;
+    if (end === tail.length && !completed) break;
+    entry.summaryCursor = start + end;
+    const fenced = (match[0].match(/\x60{3}/g) || []).length;
+    const inCode = entry.summaryInCode;
+    if (fenced % 2) entry.summaryInCode = !inCode;
+    if (inCode || fenced || (clipped && match.index === 0)) continue;
+
+    const sentence = match[0].trim()
+      .replace(/^(?:[#>*-]+|\d+[.)])\s*/, "")
+      .replace(/^(?:черновик|анализ|план|reasoning|analysis)\s*:\s*/i, "");
+    const pivot = thoughtTopicShift.test(sentence);
+    const intent = sentence.replace(thoughtTopicShift, "").replace(thoughtIntent, "");
+    const action = thoughtActions.find(([, pattern]) => pattern.test(intent));
+    if (!action) continue;
+    const [kind, pattern, label] = action;
+    const subject = intent.replace(pattern, "").replace(/[.!?]+$/, "").trim();
+    if (subject.length < 5 || !/\p{L}{3}/u.test(subject)) continue;
+    const topic = thoughtTopic(subject);
+    if (!topic.length) continue;
+    if (entry.summaryKind === kind) {
+      if (relatedThoughtTopics(entry.summaryTopic, topic)) {
+        entry.summaryCandidate = null;
+        continue;
+      }
+      if (!pivot && !(entry.summaryCandidate && relatedThoughtTopics(entry.summaryCandidate, topic))) {
+        entry.summaryCandidate = topic;
+        continue;
       }
     }
-    return clipSubject(line.charAt(0).toLocaleUpperCase() + line.slice(1), 112).replace(/[.!?]$/, "");
+    entry.summary = clipSubject(`${label} ${subject.replace(/[\x60*]/g, "")}`, 105);
+    entry.summaryKind = kind;
+    entry.summaryTopic = topic;
+    entry.summaryCandidate = null;
   }
-  return "";
+  return entry.summary || "";
 }
 
 function renderThinkingTimeline(state) {
@@ -4095,7 +4347,7 @@ function renderThinkingTimeline(state) {
       }
 
       const thoughtHtml = renderRichText(entry.content || "");
-      const thoughtPreview = entry.summary || makeTimelinePreview(entry.content, entry.completed) || "Обдумываю следующий шаг";
+      const thoughtPreview = entry.summary || updateThoughtSummary(entry, entry.completed) || "Обдумываю следующий шаг";
       return `
         <div class="timeline-row thought-row ${entry.completed ? "completed" : "streaming"} ${expandState}" data-entry-id="${entryId}" data-entry-type="thought">
           <button type="button" class="timeline-row-header" aria-expanded="${expanded}">
@@ -4541,10 +4793,18 @@ async function loadToolsCatalog() {
   }
 }
 
+let renderedPlanKey = "";
+const expandedPlanSteps = new Set();
+
 function renderActivePlan(plan) {
   if (!activePlanPanel || !activePlanToggle || !activePlanTitle || !activePlanList || !activePlanStepCount || !activePlanProgressFill) {
     return;
   }
+  const planKey = JSON.stringify(Array.isArray(plan?.steps) ? plan.steps.map(({ description, status }) => [description, status]) : []);
+  const displayKey = `${plan?.title || ""}:${planKey}`;
+  if (displayKey === renderedPlanKey) return;
+  if (activePlanTitle.textContent !== (plan?.title || "")) expandedPlanSteps.clear();
+  renderedPlanKey = displayKey;
   if (!plan || !plan.title || !Array.isArray(plan.steps) || !plan.steps.length) {
     activePlanPanel.classList.add("hidden");
     activePlanPanel.classList.add("is-collapsed");
@@ -4571,23 +4831,30 @@ function renderActivePlan(plan) {
     pending: `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/></svg>`,
   };
 
+  const focusedStep = activePlanList.contains(document.activeElement) ? document.activeElement.dataset.stepKey : null;
+  const scroll = activePlanList.scrollTop;
   activePlanList.innerHTML = plan.steps.map((step, index) => {
     const status = step.status || "pending";
     const markerClass = status === "done" ? "done" : status === "in_progress" ? "in-progress" : "pending";
     const statusLabel = status === "done" ? "Готово" : status === "in_progress" ? "В работе" : "Не сделано";
     const desc = String(step.description || "").trim();
     const markerSvg = statusSvgs[status] || statusSvgs.pending;
+    const key = `${index}:${desc}`;
+    const expanded = expandedPlanSteps.has(key);
     return `
-      <div class="active-plan-step ${markerClass}" style="--step-index: ${index}" type="button" aria-expanded="false">
+      <button class="active-plan-step surface-action ${markerClass}${expanded ? " expanded" : ""}" data-step-key="${escapeHtml(key)}" type="button" aria-expanded="${expanded}">
         <span class="active-plan-step-marker" aria-hidden="true">${markerSvg}</span>
         <span class="active-plan-step-text" title="${escapeHtml(statusLabel)}: ${escapeHtml(desc)}">${escapeHtml(desc)}</span>
-      </div>
+      </button>
     `;
   }).join("");
-
+  activePlanList.scrollTop = scroll;
   activePlanList.querySelectorAll(".active-plan-step").forEach((stepEl) => {
+    if (stepEl.dataset.stepKey === focusedStep) stepEl.focus({ preventScroll: true });
     stepEl.addEventListener("click", () => {
       const expanded = stepEl.classList.toggle("expanded");
+      if (expanded) expandedPlanSteps.add(stepEl.dataset.stepKey);
+      else expandedPlanSteps.delete(stepEl.dataset.stepKey);
       stepEl.setAttribute("aria-expanded", String(expanded));
     });
   });
@@ -4884,7 +5151,9 @@ function setSystemPromptModalOpen(open) {
   }
   systemPromptModal.classList.toggle("hidden", !open);
   systemPromptModal.setAttribute("aria-hidden", open ? "false" : "true");
+  settingsDrawer.inert = open;
   if (!open) {
+    if (!settingsDrawer.classList.contains("hidden")) activeSettingsTab.focus();
     editingSystemPromptId = null;
     if (systemPromptForm) {
       systemPromptForm.reset();
@@ -4938,7 +5207,7 @@ async function deleteSystemPrompt(profileId) {
   if (!profile) {
     return;
   }
-  if (!window.confirm(`Удалить промт "${profile.name}"?`)) {
+  if (!await askAction({ title: "Удалить промт?", description: profile.name, confirmLabel: "Удалить", danger: true })) {
     return;
   }
   try {
@@ -5036,7 +5305,7 @@ async function selectPresetByIndex(presetIndex) {
 async function deletePresetByIndex(presetIndex) {
   const preset = configCache?.presets?.find((item) => item.index === presetIndex);
   const name = preset?.name || "этот пресет";
-  if (!window.confirm(`Удалить пресет "${name}"?`)) {
+  if (!await askAction({ title: "Удалить пресет?", description: name, confirmLabel: "Удалить", danger: true })) {
     return;
   }
 
@@ -5252,7 +5521,7 @@ async function refreshHealth() {
       updateAsrDescription(voiceAsrSelect, voiceAsrDescription);
     }
   }
-  
+
   // Синхронизируем выбранные модели в обоих селектах, если они существуют
   if (loadingModelSelect && data.selected_model_key) {
     loadingModelSelect.value = data.selected_model_key;
@@ -5262,7 +5531,7 @@ async function refreshHealth() {
       updateModelDescription(loadingModelSelect, loadingModelDescription);
     }
   }
-  
+
   return isOnline;
 }
 
@@ -5280,10 +5549,6 @@ async function refreshContext() {
     updateContextIndicator(data);
     return data;
   } catch {
-    contextIndicator.style.setProperty("--context-fill", "0%");
-    contextIndicatorText.textContent = "ctx";
-    contextIndicator.title = "Контекст недоступен";
-    contextIndicator.setAttribute("aria-label", "Контекст недоступен");
     return null;
   }
 }
@@ -5626,7 +5891,7 @@ async function readEventStream(response, handlers) {
 
 async function runChatStream(message, images, options = {}) {
 
-  const { skipUserAppend = false, isVoiceSubmission = false } = options;
+  const { observedResponse } = options;
 
   let assistantNode = null;
   const activityNode = createMessage("thinking", "");
@@ -5638,8 +5903,8 @@ async function runChatStream(message, images, options = {}) {
   let pendingAnswer = null;
   let receivedDone = false;
   let localChangeReviewId = "";
-  let assistantReplyClosed = false;
   let contextCompactionNotice = null;
+  let compactionOutputCount = "";
 
   function trackGeneratedText(key, content) {
     stepBytes.set(key, streamEncoder.encode(String(content || "")).length);
@@ -5679,7 +5944,6 @@ async function runChatStream(message, images, options = {}) {
       state.activityLabel = "Пишу ответ";
       assistantNode = createMessage("assistant", "");
       streamPhase = "assistant";
-      assistantReplyClosed = false;
     }
     return assistantNode;
   }
@@ -5697,6 +5961,7 @@ async function runChatStream(message, images, options = {}) {
   function finishActivity(interrupted = false) {
     flushStreamFrame();
     if (assistantNode) highlightCodeBlocks(assistantNode.bodyNode);
+    activityNode.article.classList.remove("compaction-active");
     finalizeThinkingState(state, interrupted);
     if (!state.timeline.length && !state.stepTokens) {
       thinkingStates.delete(activityNode.thinkingStateId);
@@ -5706,10 +5971,12 @@ async function runChatStream(message, images, options = {}) {
 
   function beginGenerationStep() {
     currentThinkingState();
+    activityNode.article.classList.remove("compaction-active");
     completeThoughtTimelineEntry(state);
     stepBytes.clear();
     state.stepTokens = 0;
     state.stepTokensExact = false;
+    state.promptProgress = null;
     state.mode = "prefill";
     state.lastEventKind = "generation_start";
     state.activeToolName = "";
@@ -5721,10 +5988,10 @@ async function runChatStream(message, images, options = {}) {
   try {
     const useRemoteModel = clientModeWithoutModel && executionTargetSelect?.value === "remote";
     const delegateToolsToRemote = !clientModeWithoutModel && executionTargetSelect?.value === "remote";
-    const response = await fetch(useRemoteModel ? "/api/remote/chat/stream" : "/api/chat/stream", {
+    const response = observedResponse || await fetch(useRemoteModel ? "/api/remote/chat/stream" : "/api/chat/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message, images, chat_id: currentChatId, tool_target: delegateToolsToRemote ? "remote" : "local" }),
+      body: JSON.stringify({ message, images, chat_id: currentChatId, edited: Boolean(options.skipUserAppend), tool_target: delegateToolsToRemote ? "remote" : "local" }),
     });
 
     if (!response.ok) {
@@ -5767,19 +6034,25 @@ async function runChatStream(message, images, options = {}) {
         pendingAnswer = payload.content ?? "";
         requestStreamFrame();
       },
-      prompt_progress: (payload) => {
-        if (typeof payload.percent === "number") {
+      prompt_progress: ({ percent, processed, total, cached }) => {
+        if (state.mode !== "prefill" || state.activityLabel !== "Обрабатываю контекст" ||
+            pendingThought !== null || pendingAnswer !== null) return;
+        const previous = state.promptProgress;
+        if (previous?.processed != null && Number.isInteger(processed) && processed < previous.processed) return;
+        state.promptProgress = {
+          percent: Number.isFinite(percent) ? Math.round(percent) : (previous?.percent ?? null),
+          processed: Number.isInteger(processed) && processed >= 0 ? processed : (previous?.processed ?? null),
+          total: Number.isInteger(total) && total > 0 ? total : (previous?.total ?? null),
+          cached,
+        };
+        if (Number.isFinite(percent)) {
           hasRealPromptProgress = true;
           lastRealPromptProgressAt = Date.now();
-          generationProgressPercent = payload.percent;
+          generationProgressPercent = percent;
           generationProgressPhase = "thinking";
           updateGenerationProgressUI();
-          setLiveStatus(`Обработка контекста: ${Math.round(payload.percent)}%`, true);
-          if (state.mode === "prefill") {
-            state.activityLabel = `Обрабатываю контекст · ${Math.round(payload.percent)}%`;
-            updateThinkingToggle(state);
-          }
         }
+        updateThinkingToggle(state);
       },
       decode_progress: (payload) => {
         if (typeof payload.percent === "number") {
@@ -5871,6 +6144,7 @@ async function runChatStream(message, images, options = {}) {
       },
       tool_result: (payload) => {
         stopLiveStatusTimer();
+        if (typeof payload.success === "boolean") showChatWorkResult(payload.success ? "success" : "error");
         setLiveStatus("Ожидаем следующий шаг агента...", true);
         const iter = payload.iteration ?? 0;
         const toolId = payload.tool_call_id || `tool-${payload.tool_name}-${iter}`;
@@ -5903,115 +6177,62 @@ async function runChatStream(message, images, options = {}) {
           addMessage("system", payload.message);
         }
       },
-      context_compaction_start: (payload) => {
+      context_compaction_start: ({ used, exact }) => {
+        compactionOutputCount = "";
         currentThinkingState();
+        state.mode = "compacting";
         state.activityLabel = "Сжимаю контекст";
-        updateThinkingToggle(state);
-        liveStatus?.classList.add("is-compacting");
-        const used = Number(payload.used || 0).toLocaleString("ru-RU");
-        const capacity = Number(payload.capacity || 0).toLocaleString("ru-RU");
-        setLiveStatus(`Сжимаю контекст: ${used} из ${capacity} токенов · этап 1/2`, true);
-        if (!contextCompactionNotice || !contextCompactionNotice.article.classList.contains("is-running")) {
-          contextCompactionNotice = addMessage("system", "Собираю старые шаги и освобождаю место для продолжения…");
-          contextCompactionNotice.article.classList.add("context-compaction-note", "is-running");
-        }
-        contextCompactionNotice?.article.classList.remove("is-briefing");
-        contextCompactionNotice?.article.classList.add("is-algorithmic");
-        if (liveStatusProgress) {
-          liveStatusProgress.classList.remove("hidden");
-          liveStatusProgress.classList.remove("is-indeterminate");
-          liveStatusProgressBar.style.width = "28%";
-          liveStatusProgressText.textContent = "1/2";
-        }
+        activityNode.article.classList.add("compaction-active");
+        const detail = Number.isInteger(used) && used > 0
+          ? `В контексте ${exact ? "" : "≈"}${tokenCountFormat.format(used)} ток.`
+          : "";
+        contextCompactionNotice = createCompactionMarker("algorithmic", detail, activityNode.article);
+        stopLiveStatusTimer();
+        stopGenerationProgress();
       },
-      context_compaction_phase: (payload) => {
-        if (payload.phase !== "brief") return;
-        const detail = Number(payload.algorithm_chars || 0);
-        setLiveStatus("Собираю краткую выжимку активной моделью · этап 2/2", true);
-        if (contextCompactionNotice) {
-          contextCompactionNotice.article.classList.remove("is-algorithmic");
-          contextCompactionNotice.article.classList.add("is-briefing");
-          setMessageBody(
-            contextCompactionNotice.bodyNode,
-            `Старая история свёрнута. Готовлю техническую выжимку (${detail.toLocaleString("ru-RU")} знаков)…`
-          );
+      context_compaction_phase: ({ phase, processed, total, generated, generated_exact }) => {
+        if (!contextCompactionNotice) return;
+        const decoding = phase === "decode";
+        const parts = [];
+        if (Number.isInteger(total) && Number.isInteger(processed) && total > 0) {
+          const ready = Math.max(0, Math.min(processed, total));
+          parts.push(`${tokenCountFormat.format(ready)}/${tokenCountFormat.format(total)} ток.`);
+          if (!decoding) parts.push(`осталось ${tokenCountFormat.format(total - ready)}`);
         }
-        if (liveStatusProgress) {
-          liveStatusProgress.classList.remove("hidden", "is-indeterminate");
-          liveStatusProgressBar.style.width = "68%";
-          liveStatusProgressText.textContent = "2/2";
-        }
+        compactionOutputCount = decoding && Number.isInteger(generated) && generated >= 0
+          ? `выход ${generated_exact ? "" : "≈"}${tokenCountFormat.format(generated)} ток.`
+          : "";
+        if (compactionOutputCount) parts.push(compactionOutputCount);
+        updateCompactionMarker(contextCompactionNotice, decoding ? "briefingDecode" : "briefing", parts.join(" · "));
       },
-      context_compaction_done: async (payload) => {
-        liveStatus?.classList.remove("is-compacting");
-        if (liveStatusProgress) {
-          liveStatusProgress.classList.remove("is-indeterminate");
-          liveStatusProgress.classList.add("hidden");
-        }
+      context_compaction_done: (payload) => {
         if (contextCompactionNotice) {
-          const ratio = Number(payload.compaction_ratio);
-          const reduction = Number.isFinite(ratio) ? Math.max(0, Math.min(99, Math.round((1 - ratio) * 100))) : null;
-          const note = payload.briefed
-            ? reduction == null
-              ? "Контекст сжат и свёрнут в краткую выжимку. Jarvis продолжает задачу с сохранёнными свежими шагами."
-              : `Токенизатор подтвердил сокращение контекста на ${reduction}%. Jarvis продолжает задачу с краткой выжимкой и сохранёнными свежими шагами.`
-            : payload.brief_warning
-              ? `Старая история алгоритмически свёрнута. Краткая выжимка модели не удалась: ${payload.brief_warning}. Jarvis продолжает с сохранённой историей.`
-              : "Контекст сжат алгоритмически. Jarvis продолжает задачу с сохранёнными свежими шагами.";
-          setMessageBody(
-            contextCompactionNotice.bodyNode,
-            note
-          );
-          contextCompactionNotice.article.classList.remove("is-running", "is-algorithmic", "is-briefing");
-          contextCompactionNotice.article.classList.add("is-complete");
-
-          // Replace the old visible transcript with the compact marker while
-          // preserving the latest user request and this turn's newer events.
-          const userMessages = Array.from(chatLog.querySelectorAll(".message.user"));
-          const latestUser = userMessages[userMessages.length - 1];
-          if (latestUser && contextCompactionNotice.article.isConnected) {
-            chatLog.insertBefore(contextCompactionNotice.article, latestUser);
-            let previous = contextCompactionNotice.article.previousElementSibling;
-            while (previous) {
-              const toRemove = previous;
-              previous = previous.previousElementSibling;
-              if (toRemove.classList.contains("message")) toRemove.remove();
-            }
-          }
+          const before = Number(payload.previous_used);
+          const after = Number(payload.used);
+          const detail = payload.exact && after > 0 && before > after
+            ? `${tokenCountFormat.format(before)} → ${tokenCountFormat.format(after)} ток.`
+            : "";
+          const summary = payload.briefed ? [detail, compactionOutputCount].filter(Boolean).join(" · ") : detail;
+          updateCompactionMarker(contextCompactionNotice, payload.briefed ? "done" : "algorithm", summary);
         }
-        if (payload?.capacity) updateContextIndicator(payload);
-        setLiveStatus("Контекст сжат, продолжаю задачу…", true);
-        await refreshContext();
+        if (payload.capacity) updateContextIndicator(payload);
       },
       context_compaction_error: (payload) => {
-        liveStatus?.classList.remove("is-compacting");
-        if (liveStatusProgress) {
-          liveStatusProgress.classList.remove("is-indeterminate");
-          liveStatusProgress.classList.add("hidden");
+        if (contextCompactionNotice) {
+          updateCompactionMarker(contextCompactionNotice, "error", payload.message || "");
         }
-        const reason = payload.message || "неизвестная ошибка";
-        const wasCompacted = /история сжата|контекст сжат/i.test(reason);
-        if (contextCompactionNotice?.article.classList.contains("is-running")) {
-          setMessageBody(
-            contextCompactionNotice.bodyNode,
-            wasCompacted
-              ? `Контекст сжат, но продолжить не удалось: ${reason}`
-              : `Автоматическое сжатие контекста не выполнено: ${reason}`
-          );
-          contextCompactionNotice.article.classList.remove("is-running", "is-algorithmic", "is-briefing");
-          contextCompactionNotice.article.classList.add("is-error");
-        }
-        setLiveStatus(
-          wasCompacted ? `Контекст сжат, но запрос не помещается: ${reason}` : `Сжатие контекста не выполнено: ${reason}`,
-          true
-        );
+        activityNode.article.classList.remove("compaction-active");
       },
       error: (payload) => {
+        showChatWorkResult("error");
         stopLiveStatusTimer();
         stopGenerationProgress();
         clearImageGenPlaceholders();
         const errorMessage = payload.message || "Неизвестная ошибка";
-        if (!shouldSuppressSystemErrorMessage(errorMessage)) {
+        if (contextCompactionNotice && errorMessage.includes("превышают окно контекста")) {
+          updateCompactionMarker(contextCompactionNotice, "error", errorMessage);
+          setLiveStatus("Ответ прерван", false);
+        } else if (!shouldSuppressSystemErrorMessage(errorMessage)) {
           addMessage("system", `Ошибка: ${errorMessage}`);
           setLiveStatus("Ошибка ответа", false);
         }
@@ -6041,14 +6262,12 @@ async function runChatStream(message, images, options = {}) {
 
         // Если сервер прислал пустой final, но ответ уже отрисован — не затираем
         // накопленный текст и не портим markdown-форматирование.
-        if (!finalText && currentRawText) {
-          assistantReplyClosed = true;
-        } else if (finalText && (streamPhase !== "assistant" || currentRawText !== finalText)) {
+        if ((finalText || payload.attachments?.length) && (streamPhase !== "assistant" || currentRawText !== finalText)) {
           const node = ensureAssistantNode();
           trackGeneratedText("answer", rawFinalContent);
           setMessageBody(node.bodyNode, rawFinalContent);
-          assistantReplyClosed = true;
         }
+        if (payload.attachments?.length) renderChatAttachments(ensureAssistantNode().article, payload.attachments);
 
         finishActivity();
 
@@ -6080,11 +6299,8 @@ async function runChatStream(message, images, options = {}) {
         finishActivity();
         stopLiveStatusTimer();
         clearImageGenPlaceholders();
-        if (!assistantNode) assistantNode = createMessage("assistant", "");
-        if (!assistantNode.bodyNode.textContent.trim() && !assistantReplyClosed) {
-          setMessageBody(assistantNode.bodyNode, "(пустой ответ)");
-        }
         if (payload.changes?.files?.length) {
+          if (!assistantNode) assistantNode = createMessage("assistant", "");
           renderChangeReviewButton(assistantNode.article, {
             ...payload.changes,
             remote_model: useRemoteModel,
@@ -6096,17 +6312,21 @@ async function runChatStream(message, images, options = {}) {
       },
     });
   } catch (error) {
+    showChatWorkResult("error");
     stopLiveStatusTimer();
     addMessage("system", `Ошибка чата: ${error.message}`);
     setLiveStatus("Ошибка чата", false);
     await persistCurrentChatState({ immediate: true });
   } finally {
+    if (contextCompactionNotice?.matches('[data-outcome="algorithmic"], [data-outcome="briefing"], [data-outcome="briefingDecode"]')) {
+      updateCompactionMarker(contextCompactionNotice, "interrupted");
+    }
     if (!receivedDone) finishActivity(true);
     document.body.classList.remove("is-chat-streaming");
     setGeneratingState(false);
     await persistCurrentChatState({ immediate: true });
     refreshContext();
-    messageInput.focus();
+    if (!observedResponse) messageInput.focus();
     autoResizeMessageInput();
     trySubmitQueuedVoiceCommand();
   }
@@ -6122,6 +6342,12 @@ async function sendMessage(event) {
     return;
   }
 
+  await syncPhoneChats();
+  if (phoneBusyChat) return;
+  if (phoneMode && !window.JarvisPhone.canRun()) {
+    setLiveStatus("Разрешите запуск агента с телефона в настройках Jarvis на Mac.", false);
+    return;
+  }
   const message = messageInput.value.trim();
   const images = [...pendingImages];
   const isVoiceSubmission = voiceSubmitRequested && !images.length;
@@ -6136,7 +6362,7 @@ async function sendMessage(event) {
 
   // In the model-less client mode, the paired host handles the whole request.
   // Otherwise the local model runs here and only tool calls go to the target.
-  if (!clientModeWithoutModel || executionTargetSelect?.value !== "remote") runSystemCheck();
+  if (!phoneMode && (!clientModeWithoutModel || executionTargetSelect?.value !== "remote")) runSystemCheck();
 
   if (!currentChatId) {
     await createNewChat();
@@ -6283,31 +6509,57 @@ if (newChatBtn) {
     }
   });
 }
+chatActionsMenu.addEventListener("click", async (event) => {
+  const actionButton = event.target.closest("[data-chat-action]");
+  const chatId = openChatMenuId;
+  if (!actionButton || !chatId) return;
+  closeChatActionsMenu({ restoreFocus: true });
+  try {
+    switch (actionButton.dataset.chatAction) {
+      case "rename": await renameChat(chatId); break;
+      case "delete": await deleteChat(chatId); break;
+      case "summarize": await summarizeChat(chatId); break;
+    }
+  } catch (error) {
+    setLiveStatus(error.message, false);
+  }
+});
+
+chatActionsMenu.addEventListener("keydown", (event) => {
+  const buttons = [...chatActionsMenu.querySelectorAll("button")];
+  const current = buttons.indexOf(event.target);
+  if (current < 0) return;
+  let next;
+  switch (event.key) {
+    case "ArrowDown": next = (current + 1) % buttons.length; break;
+    case "ArrowUp": next = (current - 1 + buttons.length) % buttons.length; break;
+    case "Home": next = 0; break;
+    case "End": next = buttons.length - 1; break;
+    default: return;
+  }
+  event.preventDefault();
+  buttons[next].focus();
+});
+
+function closeChatActionsMenu({ restoreFocus = false } = {}) {
+  if (!openChatMenuId) return;
+  const chatId = openChatMenuId;
+  openChatMenuId = null;
+  renderChatList();
+  if (restoreFocus) {
+    chatList.querySelector(`[data-chat-menu-trigger="${CSS.escape(chatId)}"]`)?.focus({ preventScroll: true });
+  }
+}
+
 if (chatList) {
   chatList.addEventListener("click", async (event) => {
-    const actionButton = event.target.closest("[data-chat-action]");
-    if (actionButton) {
-      const action = actionButton.getAttribute("data-chat-action");
-      const chatId = actionButton.getAttribute("data-chat-id");
-      try {
-        if (action === "rename") {
-          await renameChat(chatId);
-        } else if (action === "delete") {
-          await deleteChat(chatId);
-        } else if (action === "summarize") {
-          await summarizeChat(chatId);
-        }
-      } catch (error) {
-        addMessage("system", `Ошибка действия с чатом: ${error.message}`);
-      }
-      return;
-    }
-
     const menuTrigger = event.target.closest("[data-chat-menu-trigger]");
     if (menuTrigger) {
       const chatId = menuTrigger.getAttribute("data-chat-menu-trigger");
       openChatMenuId = openChatMenuId === chatId ? null : chatId;
       renderChatList();
+      const trigger = chatList.querySelector(`[data-chat-menu-trigger="${CSS.escape(chatId)}"]`);
+      (openChatMenuId ? chatActionsMenu.querySelector("button") : trigger)?.focus({ preventScroll: true });
       return;
     }
 
@@ -6324,12 +6576,7 @@ if (chatList) {
   });
 }
 document.addEventListener("click", (event) => {
-  if (!event.target.closest(".chat-menu-wrap")) {
-    if (openChatMenuId !== null) {
-      openChatMenuId = null;
-      renderChatList();
-    }
-  }
+  if (!event.target.closest(".chat-menu-wrap, #chat-actions-menu")) closeChatActionsMenu();
 });
 
 window.addEventListener("resize", () => {
@@ -6341,16 +6588,9 @@ if (chatList) {
     requestAnimationFrame(positionOpenChatMenu);
   }, { passive: true });
 }
-if (settingsToggleBtn) {
-  settingsToggleBtn.addEventListener("click", () => {
-    renderToolsList();
-    refreshTelegramAccountStatus();
-    loadSystemPrompts();
-    refreshRemoteState();
-    refreshRemoteDevices();
-    setSettingsDrawerOpen(true);
-  });
-}
+settingsToggleBtn.addEventListener("click", () => {
+  setSettingsDrawerOpen(true, { opener: settingsToggleBtn });
+});
 
 let remotePairCountdownTimer = null;
 
@@ -6467,61 +6707,300 @@ async function refreshRemoteDevices() {
   }
 }
 
-async function loadWebSearchSettings() {
-  if (!webSearchStatusEl) return;
-  try {
-    const response = await fetch("/api/settings/web-search");
-    const payload = await response.json();
-    if (!response.ok || !payload.ok) throw new Error(payload.detail || "HTTP " + response.status);
+async function requestWebSearchSettings(changes) {
+  const response = await fetch("/api/settings/web-search", changes ? {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(changes),
+  } : undefined);
+  const payload = await response.json();
+  if (!response.ok || !payload.ok) throw new Error(payload.detail || "HTTP " + response.status);
+  return payload;
+}
 
-    webSearchClearBtn?.classList.toggle("hidden", !payload.configured);
-    if (googleApiKeyInput && document.activeElement !== googleApiKeyInput) {
-      googleApiKeyInput.value = "";
-      googleApiKeyInput.placeholder = payload.configured ? `Ключ сохранён (${payload.google_api_key_masked})` : "Вставьте ключ из AI Studio…";
-    }
-    webSearchStatusEl.textContent = payload.configured
-      ? "Поиск идёт через Google Search API. Резервная цепочка включается при ошибке или переполнении квоты."
-      : (payload.note || "");
-  } catch (error) {
-    if (webSearchStatusEl) webSearchStatusEl.textContent = `Не удалось загрузить настройку: ${String(error.message || error).slice(0, 160)}`;
+function renderBraveSearchSettings(settings) {
+  if (!braveSearchForm || !settings) return;
+  braveSearchEnabled.checked = settings.enabled;
+  braveApiKeyInput.placeholder = settings.configured
+    ? `Ключ сохранён (${settings.api_key_masked})`
+    : "Вставьте ключ Brave Search";
+  braveSearchClearBtn.classList.toggle("hidden", !settings.configured);
+  braveSearchStatus.textContent = settings.enabled
+    ? "Brave включён. Если он недоступен, Jarvis использует другие поисковики."
+    : "Brave выключен.";
+}
+
+function setBraveSearchControlsDisabled(disabled) {
+  if (!braveSearchForm) return;
+  for (const control of [braveSearchEnabled, braveApiKeyInput, braveSearchSaveBtn, braveSearchClearBtn]) {
+    control.disabled = disabled;
   }
 }
 
-async function saveWebSearchApiKey(clearKey) {
-  if (!googleApiKeyInput || !webSearchSaveBtn) return;
-  const api_key = clearKey ? "" : googleApiKeyInput.value.trim();
-  webSearchSaveBtn.disabled = true;
+async function loadWebSearchSettings() {
+  if (!braveSearchForm) return;
   try {
-    const response = await fetch("/api/settings/web-search", {
+    const payload = await requestWebSearchSettings();
+    renderBraveSearchSettings(payload.brave);
+    if (payload.brave) setBraveSearchControlsDisabled(false);
+  } catch (error) {
+    braveSearchStatus.textContent = `Не удалось загрузить настройку: ${String(error.message || error).slice(0, 160)}`;
+  }
+}
+
+async function saveBraveSearchSettings(clearKey) {
+  const changes = { provider: "brave" };
+  if (clearKey) {
+    changes.clear = true;
+  } else {
+    changes.enabled = braveSearchEnabled.checked;
+    const apiKey = braveApiKeyInput.value.trim();
+    if (apiKey) changes.api_key = apiKey;
+  }
+  setBraveSearchControlsDisabled(true);
+  try {
+    const payload = await requestWebSearchSettings(changes);
+    braveApiKeyInput.value = "";
+    renderBraveSearchSettings(payload.brave);
+  } catch (error) {
+    braveSearchStatus.textContent = `Ошибка сохранения: ${String(error.message || error).slice(0, 200)}`;
+  } finally {
+    setBraveSearchControlsDisabled(false);
+  }
+}
+
+braveSearchForm?.addEventListener("submit", (event) => {
+  event.preventDefault();
+  saveBraveSearchSettings(false);
+});
+braveSearchClearBtn?.addEventListener("click", () => saveBraveSearchSettings(true));
+
+if (!phoneMode) loadWebSearchSettings();
+
+async function syncPhoneChats() {
+  if (phoneSyncInFlight || isGeneratingResponse || chatSaveInFlight || document.visibilityState !== "visible") return;
+  const chatId = currentChatId;
+  const params = new URLSearchParams();
+  if (chatId) params.set("chat_id", chatId);
+  const revision = phoneChatRevisions.get(chatId);
+  if (revision) params.set("revision", revision);
+  phoneSyncInFlight = true;
+  try {
+    const response = await fetch("/api/settings/phone-relay/updates?" + params);
+    if (!response.ok) return;
+    const data = await response.json();
+    if (isGeneratingResponse || chatSaveInFlight || chatId !== currentChatId) return;
+    const fingerprint = JSON.stringify(data.updates || {});
+    const busyChanged = phoneBusyChat !== data.working_chat;
+    phoneBusyChat = data.working_chat || null;
+    if (data.chat && chatId === currentChatId) {
+      clearTimeout(chatSaveTimerId);
+      phoneChatRevisions.set(chatId, data.chat.revision);
+      restoreChatUiState(data.chat.ui_messages || []);
+      upsertChatSummary(data.chat);
+      refreshContext();
+    }
+    if (data.deleted && chatId === currentChatId) {
+      currentChatId = null;
+      clearChatLog();
+      await loadChats();
+      if (currentChatId) await openChat(currentChatId);
+    }
+    if (phoneMode && data.chats && JSON.stringify(data.chats) !== JSON.stringify(chatsCache)) {
+      chatsCache = data.chats;
+      updateHeroChatTitle();
+      renderChatList();
+    }
+    if (data.run && chatId === currentChatId && data.run !== lastSharedRun) {
+      lastSharedRun = data.run;
+      observingSharedRun = true;
+      setGeneratingState(true);
+      const response = sharedRunResponse(data.run);
+      runChatStream("", [], { observedResponse: response }).finally(() => {
+        observingSharedRun = false;
+        syncPhoneChats();
+      });
+    }
+    if (fingerprint !== phoneUpdatesFingerprint) {
+      phoneUpdatesFingerprint = fingerprint;
+      if (Object.keys(data.updates || {}).length) await loadChats();
+    }
+    if (busyChanged) renderChatList();
+  } catch {
+    // The desktop may be shutting down.
+  } finally {
+    phoneSyncInFlight = false;
+  }
+}
+
+function sharedRunResponse(run, readPage = async (cursor) => {
+  const response = await fetch(`/api/settings/phone-relay/events?run=${encodeURIComponent(run)}&cursor=${cursor}`);
+  if (!response.ok) throw new Error("Не удалось получить ход работы.");
+  return response.json();
+}) {
+  let cursor = 0;
+  let lastPage = Date.now();
+  let closed = false;
+  return new Response(new ReadableStream({
+    async pull(controller) {
+      try {
+        while (!closed) {
+          const page = await readPage(cursor);
+          if (closed) return;
+          if (page.events.length) {
+            cursor = page.cursor;
+            lastPage = Date.now();
+            controller.enqueue(streamEncoder.encode(page.events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("")));
+            if (page.events.some(event => event.event === "done")) controller.close();
+            return;
+          }
+          if (page.waiting && Date.now() - lastPage > 8000) throw new Error("Ход работы больше недоступен.");
+          await new Promise(resolve => setTimeout(resolve, 275));
+        }
+      } catch (error) {
+        if (!closed) controller.error(error);
+      }
+    },
+    cancel() { closed = true; },
+  }), { headers: { "Content-Type": "text/event-stream" } });
+}
+
+setInterval(syncPhoneChats, phoneMode ? 1000 : 1500);
+window.addEventListener("focus", syncPhoneChats);
+
+function initPhoneRelaySettings() {
+  const form = document.getElementById("phone-relay-form");
+  if (!form) return;
+  const status = document.getElementById("phone-relay-status");
+  const copyStatus = document.getElementById("phone-relay-copy-status");
+  const url = document.getElementById("phone-relay-url");
+  const key = document.getElementById("phone-relay-key");
+  const enabled = document.getElementById("phone-relay-enabled");
+  const share = document.getElementById("phone-relay-share");
+  const agent = document.getElementById("phone-relay-agent");
+  const invite = document.getElementById("phone-relay-invite");
+  const revoke = document.getElementById("phone-relay-revoke");
+  const code = document.getElementById("phone-relay-code");
+  const qr = document.getElementById("phone-relay-qr");
+  let inviteUrl = "";
+  let feedbackUntil = 0;
+  let timer;
+  let operation = false;
+
+  async function request(action = "", changes) {
+    const response = await fetch("/api/settings/phone-relay" + action, changes ? {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(clearKey ? { clear: true } : { api_key }),
-    });
-    const payload = await response.json();
-    if (!response.ok || !payload.ok) throw new Error(payload.detail || "HTTP " + response.status);
-
-    googleApiKeyInput.value = "";
-    loadWebSearchSettings();
-  } catch (error) {
-    if (webSearchStatusEl) webSearchStatusEl.textContent = `Ошибка сохранения: ${String(error.message || error).slice(0, 200)}`;
-  } finally {
-    webSearchSaveBtn.disabled = false;
+      body: JSON.stringify(changes),
+    } : undefined);
+    const result = await response.json();
+    if (!response.ok) throw new Error(typeof result.detail === "string" ? result.detail : "Проверьте данные подключения.");
+    return result;
   }
-}
 
-loadWebSearchSettings();
+  function render(data, fields = false) {
+    if (fields) {
+      url.value = data.url || "";
+      enabled.checked = data.enabled;
+      share.checked = data.share_chats;
+      agent.checked = data.agent_enabled;
+      agent.disabled = !share.checked;
+      key.placeholder = data.configured ? "Ключ сохранён" : "64 символа";
+    }
+    invite.disabled = !data.online;
+    revoke.disabled = !data.configured;
+    if (Date.now() < feedbackUntil) return;
+    status.textContent = data.online ? (data.agent_enabled ? "Worker подключён. Чаты и агент доступны с телефона." : data.share_chats ? "Worker подключён. Чаты синхронизируются." : "Worker подключён. Синхронизация чатов выключена.")
+      : data.enabled ? "Подключаюсь к Worker…"
+      : data.configured ? "Удалённый доступ выключен." : "Worker ещё не настроен.";
+  }
 
-if (webSearchSaveBtn) {
-  webSearchSaveBtn.addEventListener("click", () => saveWebSearchApiKey(false));
-}
-if (googleApiKeyInput) {
-  googleApiKeyInput.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") saveWebSearchApiKey(false);
+  function clearInvite() {
+    clearTimeout(timer);
+    inviteUrl = "";
+    code.hidden = true;
+    qr.removeAttribute("src");
+  }
+
+  async function run(action) {
+    if (operation) return;
+    operation = true;
+    try {
+      await action();
+    } catch (error) {
+      status.textContent = error.message;
+      feedbackUntil = Date.now() + 6000;
+    } finally {
+      operation = false;
+    }
+  }
+
+  function save() {
+    return run(async () => {
+      const result = await request("", { url: url.value.trim(), key: key.value.trim(), enabled: enabled.checked, share_chats: share.checked, agent_enabled: agent.checked });
+      key.value = "";
+      clearInvite();
+      feedbackUntil = 0;
+      render(result, true);
+    });
+  }
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    save();
   });
+  async function saveAccess() {
+    agent.disabled = !share.checked;
+    if (!share.checked) agent.checked = false;
+    if (key.placeholder !== "Ключ сохранён" || key.value || !url.value) return;
+    await save();
+    if (Date.now() < feedbackUntil) {
+      try { render(await request(), true); } catch {}
+    }
+  }
+  share.addEventListener("change", saveAccess);
+  agent.addEventListener("change", saveAccess);
+  document.getElementById("phone-relay-generate").addEventListener("click", async () => {
+    const token = Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, "0")).join("");
+    key.value = token;
+    enabled.checked = true;
+    try {
+      await navigator.clipboard.writeText(token);
+      copyStatus.textContent = "Ключ скопирован.";
+    } catch {
+      key.focus();
+      key.select();
+      copyStatus.textContent = "Скопируйте выделенный ключ.";
+    }
+  });
+  invite.addEventListener("click", () => run(async () => {
+    const result = await request("/invite", {});
+    clearInvite();
+    inviteUrl = result.url;
+    qr.src = result.qr;
+    code.hidden = false;
+    timer = setTimeout(clearInvite, result.expires_in * 1000);
+  }));
+  revoke.addEventListener("click", () => run(async () => {
+    await request("/revoke", {});
+    clearInvite();
+    status.textContent = "Доступ телефона отозван.";
+    feedbackUntil = Date.now() + 6000;
+  }));
+  document.getElementById("phone-relay-copy-link").addEventListener("click", () => run(async () => {
+    if (inviteUrl) {
+      await navigator.clipboard.writeText(inviteUrl);
+      status.textContent = "Ссылка скопирована.";
+      feedbackUntil = Date.now() + 6000;
+    }
+  }));
+
+  run(async () => render(await request(), true));
+  setInterval(() => {
+    if (!operation && form.getBoundingClientRect().width) run(async () => render(await request()));
+  }, 4000);
 }
-if (webSearchClearBtn) {
-  webSearchClearBtn.addEventListener("click", () => saveWebSearchApiKey(true));
-}
+
+if (!phoneMode) initPhoneRelaySettings();
 
 refreshRemoteDevices();
 
@@ -6531,9 +7010,7 @@ if (executionTargetSelect) {
   executionTargetSelect.addEventListener("change", () => {
     if (executionTargetSelect.value === "add") {
       executionTargetSelect.value = "local";
-      setSettingsDrawerOpen(true);
-      document.querySelector(".remote-device-panel")?.scrollIntoView({ behavior: "smooth", block: "center" });
-      remotePairHostInput?.focus({ preventScroll: true });
+      setSettingsDrawerOpen(true, { tab: document.getElementById("settings-tab-devices"), opener: executionTargetSelect });
       return;
     }
     if (executionTargetStatus) {
@@ -6641,27 +7118,33 @@ if (settingsBackdrop) {
 }
 window.addEventListener("keydown", (event) => {
   const keyTarget = event.target;
+  if (actionDialog.open) return;
   const typing = keyTarget && (keyTarget.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(keyTarget.tagName));
-  if (!typing && event.shiftKey && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+  const settingsOpen = !settingsDrawer.classList.contains("hidden");
+  if (!settingsOpen && !typing && event.shiftKey && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
     event.preventDefault();
     if (currentChatId) summarizeChat(currentChatId);
     return;
   }
   if (event.key === "Escape") {
+    if (openChatMenuId) {
+      closeChatActionsMenu({ restoreFocus: true });
+      return;
+    }
     if (activeChangeReview) {
       closeChangeReview();
       return;
     }
-    window.SidebarDrawer?.close();
-    setSettingsDrawerOpen(false);
     if (userPromptModal && !userPromptModal.classList.contains("hidden")) {
       cancelUserPrompt();
-    }
-    if (telegramSetupModal && !telegramSetupModal.classList.contains("hidden")) {
+    } else if (telegramSetupModal && !telegramSetupModal.classList.contains("hidden")) {
       setTelegramSetupModalOpen(false);
-    }
-    if (systemPromptModal && !systemPromptModal.classList.contains("hidden")) {
+    } else if (systemPromptModal && !systemPromptModal.classList.contains("hidden")) {
       setSystemPromptModalOpen(false);
+    } else if (settingsOpen) {
+      setSettingsDrawerOpen(false);
+    } else {
+      window.SidebarDrawer?.close();
     }
   }
 });
@@ -6692,7 +7175,7 @@ if (telegramAccountSetupBtn) {
 }
 if (telegramAccountDisconnectBtn) {
   telegramAccountDisconnectBtn.addEventListener("click", async () => {
-    if (!window.confirm("Отключить Telegram-аккаунт и удалить сохранённые учётные данные?")) {
+    if (!await askAction({ title: "Отключить Telegram?", description: "Сохранённые данные подключения будут удалены.", confirmLabel: "Отключить", danger: true })) {
       return;
     }
     try {
@@ -6946,6 +7429,10 @@ async function initApp() {
     }
     return;
   }
+  if (phoneMode) {
+    await window.JarvisPhone.connect();
+    return;
+  }
   try {
     if (startupSubtitle) startupSubtitle.textContent = "Запускаю рабочее пространство Jarvis…";
     if (loadingStatusText) loadingStatusText.textContent = "Читаю настройки и ищу пресеты…";
@@ -6965,9 +7452,11 @@ async function initApp() {
 
 initStreamFollow();
 initApp();
-setInterval(pollVoiceState, 250);
+if (!phoneMode) {
+  setInterval(pollVoiceState, 250);
+  setInterval(refreshBackgroundTasks, 2000);
+}
 setInterval(renderChatList, 60000);
-setInterval(refreshBackgroundTasks, 2000);
 
 // === Responsive sidebar drawer (<=900px): burger toggle, overlay, auto-close ===
 (function initSidebarDrawer() {
@@ -6979,6 +7468,7 @@ setInterval(refreshBackgroundTasks, 2000);
   const isNarrow = () => window.matchMedia("(max-width: 900px)").matches;
 
   function setSidebarOpen(open) {
+    if (!open) closeChatActionsMenu();
     sidebar.classList.toggle("is-open", open);
     overlay?.classList.toggle("hidden", !open);
     toggleBtn.setAttribute("aria-expanded", String(open));
@@ -7004,7 +7494,7 @@ setInterval(refreshBackgroundTasks, 2000);
     "click",
     (event) => {
       const target = event.target;
-      if (!target.closest(".chat-list-item, .sidebar-new-chat, .sidebar-settings-btn")) return;
+      if (!target.closest(".chat-list-item, .sidebar-new-chat")) return;
       setTimeout(closeSidebar, 160); // let the chat switch animation start first
     },
     true,

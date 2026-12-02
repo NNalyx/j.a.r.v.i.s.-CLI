@@ -9,11 +9,12 @@ TOOLS_DEFINITION = [
         "type": "function",
         "function": {
             "name": "search_web",
-            "description": "Search public web pages. CALL for current/changing facts, news, recent releases, prices, schedules, or when the user says search/look up/verify online. Do not use for stable general knowledge or to read a URL the user already gave (use read_url). Returns up to 10 result titles and links.",
+            "description": "Search public web pages. CALL for current/changing facts, news, recent releases, prices, schedules, or when the user says search/look up/verify online. Do not use for stable general knowledge or to read a URL the user already gave (use read_url). Returns up to 10 result titles, links, and snippets. Search tries Chrome first and switches providers automatically. Set use_browser=true when the user asks to see the browser window.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Search query string"}
+                    "query": {"type": "string", "description": "Search query string"},
+                    "use_browser": {"type": "boolean", "description": "Show the Chrome window during the search.", "default": False}
                 },
                 "required": ["query"]
             }

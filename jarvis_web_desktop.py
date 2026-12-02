@@ -1,4 +1,5 @@
 import json
+import asyncio
 import base64
 import atexit
 import ctypes
@@ -8,6 +9,7 @@ import queue
 import re
 import secrets
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -18,6 +20,7 @@ import uuid
 import webbrowser
 from copy import deepcopy
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 
@@ -52,11 +55,13 @@ except ImportError:
 import config_manager
 import llama_runtime
 from jarvis_core import state
+from jarvis_core.chat_attachments import CHUNK_SIZE, normalize_items, retain_files, retained_file, split_markup
 from jarvis_core.types import ToolResult
 from jarvis_tools.definitions import CLIENT_LOCAL_TOOL_NAMES, TOOLS_MAP
 from jarvis_tools.background import list_background_tasks, stop_background_task
 from jarvis_tools.change_tracking import apply_file_change, begin_change_session, finish_change_session, get_change_review
 from jarvis_fast_mode import FastCommandRouter
+from jarvis_phone import PhoneRelay
 
 from jarvis_cli_gui import (
     AnimationManager,
@@ -187,6 +192,13 @@ voice_message_session: Optional[Dict[str, Any]] = None
 active_stream_lock = threading.Lock()
 active_stream_bridge = None
 active_chat_id: Optional[str] = None
+phone_chat_updates: Dict[str, str] = {}
+phone_streams = {}
+_PHONE_STREAM_EVENTS = frozenset("""generation_start generation_usage thinking_delta thinking_block
+    content_delta prompt_progress decode_progress plan_update image_progress tool_call_start tool_call_delta
+    tool_call_finish tool_call_cancel tool_call tool_result status context_compaction_start
+    context_compaction_phase context_compaction_done context_compaction_error error final user_prompt
+    user_prompt_close done change_scope""".split())
 
 AUTO_COMPACTION_THRESHOLD = 0.85
 AUTO_COMPACTION_KEEP_MESSAGES = 4
@@ -407,6 +419,7 @@ def register_user_prompt(question: str, timeout: float = 120.0) -> Optional[str]
 
         with _user_prompt_lock:
             answer = pending_user_answers.pop(prompt_id, None)
+        bridge.push("user_prompt_close", prompt_id=prompt_id)
         return answer
     except Exception:
         # Tell the UI to close the modal when the prompt expired or was cancelled.
@@ -690,6 +703,11 @@ def _lan_address() -> str:
 async def api_token_middleware(request, call_next):
     """Проверять токен для всех /api/* запросов, кроме health-check."""
     path = request.url.path
+    if path.startswith("/static/") and path not in {
+        "/static/app.css", "/static/app.js", "/static/vendor/atom-one-dark.min.css",
+        "/static/vendor/highlight.min.js",
+    }:
+        return JSONResponse({"detail": "Not found"}, status_code=404)
     client_host = request.client.host if request.client else ""
     if path == "/" and client_host not in {"127.0.0.1", "::1", "localhost"}:
         return JSONResponse({"detail": "Откройте интерфейс Jarvis локально; для подключения используйте код сопряжения."}, status_code=403)
@@ -729,6 +747,15 @@ class ChatRequest(BaseModel):
     images: List[str] = Field(default_factory=list)
     chat_id: Optional[str] = None
     tool_target: str = "local"
+    edited: bool = False
+
+
+class PhoneRelayRequest(BaseModel):
+    url: str = Field(max_length=250)
+    key: str = Field(default="", max_length=64)
+    enabled: bool
+    share_chats: bool = False
+    agent_enabled: bool = False
 
 
 class RemotePairClaimRequest(BaseModel):
@@ -764,6 +791,7 @@ class CreateChatRequest(BaseModel):
 
 
 class ChatStateRequest(BaseModel):
+    phone_revision: Optional[str] = None
     title: Optional[str] = None
     ui_messages: List[Dict[str, Any]] = Field(default_factory=list)
 
@@ -850,8 +878,10 @@ class ASRSettingsRequest(BaseModel):
 
 
 class WebSearchSettingsRequest(BaseModel):
-    api_key: Optional[str] = None  # Новый ключ Google (Gemini API). Пустая строка — очистить.
-    clear: bool = False            # Явный флаг очистки без передачи поля api_key.
+    provider: Literal["brave"]
+    api_key: Optional[str] = None
+    enabled: Optional[bool] = None
+    clear: bool = False
 
 
 class SystemCheckFixRequest(BaseModel):
@@ -1160,6 +1190,29 @@ def _chat_file_path(chat_id: str) -> str:
     return os.path.join(CHAT_STORAGE_DIR, f"{_safe_chat_id(chat_id)}.json")
 
 
+def _chat_attachment_directory(chat_id: str) -> Path:
+    return Path(CHAT_STORAGE_DIR) / "attachments" / _safe_chat_id(chat_id)
+
+
+def _chat_attachment_path(chat_id: str, attachment_id: str) -> Path:
+    file = retained_file(_chat_attachment_directory(chat_id), attachment_id)
+    if file is None or not Path(_chat_file_path(chat_id)).is_file():
+        raise HTTPException(404, "Вложение недоступно.")
+    return file
+
+
+def _chat_attachment_chunk(chat_id: str, attachment_id: str, offset: int) -> dict:
+    if offset < 0 or offset % CHUNK_SIZE:
+        raise HTTPException(400, "Некорректное смещение вложения.")
+    try:
+        with _chat_attachment_path(chat_id, attachment_id).open("rb") as file:
+            file.seek(offset)
+            data = file.read(CHUNK_SIZE)
+    except OSError as error:
+        raise HTTPException(404, "Вложение недоступно.") from error
+    return {"data": base64.b64encode(data).decode("ascii"), "next": offset + len(data) if len(data) == CHUNK_SIZE else None}
+
+
 def _default_agent_messages() -> List[Dict[str, Any]]:
     desktop_app.agent.refresh_system_prompt()
     return [{"role": "system", "content": desktop_app.agent._build_augmented_system_prompt()}]
@@ -1311,12 +1364,214 @@ def _build_transcript_for_summary(
     return "\n\n".join(lines), kept_messages
 
 
+def _read_context_brief_stream(agent, response, report):
+    parts = []
+    generated_bytes = 0
+    progress = {"phase": "prefill"}
+    last_report = float("-inf")
+    reported = {}
+    finish_reason = None
+
+    for line in response.iter_lines():
+        if agent.stop_requested():
+            raise InterruptedError("Сжатие прервано")
+        if not line.startswith(b"data:"):
+            continue
+        raw = line[5:].strip()
+        if raw == b"[DONE]":
+            break
+        if not raw:
+            continue
+        event = json.loads(raw)
+        if event.get("error"):
+            raise ValueError(str(event["error"]))
+        prompt = event.get("prompt_progress") or {}
+        total = agent._safe_int(prompt.get("total"))
+        processed = agent._safe_int(prompt.get("processed"))
+        if progress["phase"] == "prefill" and total and total > 0 and processed is not None:
+            progress.update(processed=max(0, min(processed, total)), total=total)
+
+        choice = (event.get("choices") or [{}])[0]
+        finish_reason = choice.get("finish_reason") or finish_reason
+        delta = choice.get("delta") or {}
+        content = agent._extract_text_value(delta.get("content"))
+        reasoning = agent._extract_text_value(delta.get("reasoning_content") or delta.get("reasoning"))
+        if content:
+            parts.append(content)
+        if content or reasoning:
+            generated_bytes += len((content + reasoning).encode("utf-8"))
+            progress.update(phase="decode", generated=(generated_bytes + 3) // 4, generated_exact=False)
+            if progress.get("total"):
+                progress["processed"] = progress["total"]
+
+        usage = event.get("usage") or {}
+        timings = event.get("timings") or {}
+        prompt_tokens = agent._safe_int(usage.get("prompt_tokens"))
+        if prompt_tokens is None:
+            prompt_n = agent._safe_int(timings.get("prompt_n"))
+            if prompt_n is not None:
+                prompt_tokens = prompt_n + (agent._safe_int(timings.get("cache_n")) or 0)
+        if prompt_tokens and prompt_tokens > 0:
+            progress.update(processed=prompt_tokens, total=prompt_tokens)
+        generated = agent._safe_int(usage.get("completion_tokens"))
+        if generated is None:
+            generated = agent._safe_int(timings.get("predicted_n"))
+        if generated is not None and generated >= 0:
+            progress.update(phase="decode", generated=generated, generated_exact=True)
+
+        now = time.monotonic()
+        if len(progress) > 1 and progress != reported and (
+            now - last_report >= 0.15 or progress["phase"] != reported.get("phase")
+            or (progress.get("generated_exact") and not reported.get("generated_exact"))
+        ):
+            reported = dict(progress)
+            report("progress", reported)
+            last_report = now
+    if len(progress) > 1 and progress != reported:
+        report("progress", progress)
+    return "".join(parts), finish_reason
+
+
+def _request_context_brief(
+    agent, messages: List[Dict[str, Any]], max_tokens: int,
+    report: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+) -> str:
+    payload = agent._prepare_payload_for_backend({
+        "messages": messages,
+        "max_tokens": max(1024, min(int(max_tokens), 4096)),
+        "temperature": 0.2,
+        "stream": report is not None,
+        **({"stream_options": {"include_usage": True}} if report else {}),
+    })
+    if agent.backend == "edge0-strata":
+        payload["reasoning_effort"] = "none"
+    elif agent.backend == "llama-server" or agent._is_mlx_like_backend():
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
+
+    retried_length = False
+    while True:
+        if report:
+            if agent.stop_requested():
+                raise InterruptedError("Сжатие прервано")
+            report("progress", {"phase": "prefill"})
+        with requests.post(
+            agent.api_url,
+            json=payload,
+            headers={"Content-Type": "application/json"},
+            timeout=(10, 600),
+            stream=payload["stream"],
+        ) as response:
+            if response.status_code in {400, 422}:
+                error = response.text.lower()
+                unsupported = next(
+                    (key for key in ("chat_template_kwargs", "reasoning_effort", "return_progress", "stream_options")
+                     if key in payload and (key in error or (key == "stream_options" and "include_usage" in error))),
+                    None,
+                )
+                if unsupported:
+                    payload.pop(unsupported)
+                    continue
+                if payload["stream"] and "stream" in error:
+                    payload["stream"] = False
+                    payload.pop("return_progress", None)
+                    payload.pop("stream_options", None)
+                    continue
+            response.raise_for_status()
+            if payload["stream"] and "text/event-stream" in response.headers.get("Content-Type", ""):
+                text, finish_reason = _read_context_brief_stream(agent, response, report)
+            else:
+                data = response.json()
+                choice = (data.get("choices") or [{}])[0]
+                message = choice.get("message") or {}
+                text = _extract_text_from_agent_content(message.get("content") or data.get("content"))
+                finish_reason = choice.get("finish_reason")
+                usage = data.get("usage") or {}
+                if report and usage:
+                    report("progress", {
+                        "phase": "decode",
+                        "processed": usage.get("prompt_tokens"),
+                        "total": usage.get("prompt_tokens"),
+                        "generated": usage.get("completion_tokens"),
+                        "generated_exact": True,
+                    })
+
+        brief = agent._strip_thinking_tags(text).strip()
+        if brief:
+            return brief
+        if retried_length or finish_reason not in {"length", "max_tokens"}:
+            break
+        retried_length = True
+        payload["max_tokens"] = min(4096, payload["max_tokens"] * 2)
+    raise ValueError("Активная модель не сформировала выжимку")
+
+
+def _summarize_context_messages(agent, messages: List[Dict[str, Any]]) -> str:
+    call_metadata: Dict[str, Tuple[str, str]] = {}
+    for message in messages:
+        if message.get("role") != "assistant":
+            continue
+        for call in message.get("tool_calls") or []:
+            function = call.get("function") if isinstance(call, dict) else {}
+            if isinstance(function, dict):
+                call_metadata[str(call.get("id") or "")] = (
+                    str(function.get("name") or "tool"),
+                    str(function.get("arguments") or "{}")[:320],
+                )
+    tool_result_ids = {
+        str(message.get("tool_call_id") or "")
+        for message in messages
+        if message.get("role") == "tool"
+    }
+    summary_lines = []
+    for message in messages:
+        role = str(message.get("role") or "")
+        if role == "assistant":
+            calls = []
+            for call in message.get("tool_calls") or []:
+                fn = call.get("function") if isinstance(call, dict) else {}
+                if isinstance(fn, dict):
+                    name = str(fn.get("name") or "tool")
+                    arguments = str(fn.get("arguments") or "{}")[:320]
+                    if str(call.get("id") or "") not in tool_result_ids:
+                        calls.append(f"[{name}: {arguments} -> no recorded result]")
+            text = agent._strip_thinking_tags(
+                _extract_text_from_agent_content(message.get("content"))
+            )
+            if calls or text:
+                summary_lines.extend(calls)
+                if text:
+                    summary_lines.append("Assistant: " + " ".join(text.splitlines()[:2])[:350])
+        elif role == "user":
+            text = _extract_text_from_agent_content(message.get("content"))
+            if text:
+                summary_lines.append("User: " + " ".join(text.splitlines())[:700])
+        elif role == "tool":
+            name, arguments = call_metadata.get(
+                str(message.get("tool_call_id") or ""),
+                (str(message.get("name") or "tool"), "{}"),
+            )
+            output = agent._strip_thinking_tags(
+                _extract_text_from_agent_content(message.get("content"))
+            )
+            outcome = " ".join(line.strip() for line in output.splitlines() if line.strip())[:280]
+            summary_lines.append(f"[{name}: {arguments} -> {outcome or 'done'}]")
+        elif role == "system":
+            prior_summary = agent._strip_thinking_tags(
+                _extract_text_from_agent_content(message.get("content"))
+            )
+            if prior_summary:
+                summary_lines.append("Earlier compacted state: " + " ".join(prior_summary.splitlines())[:4000])
+    return "\n".join(summary_lines[-120:])[-12000:]
+
+
 def _compact_chat_context(
     chat_id: str,
     keep_last_n: int = AUTO_COMPACTION_KEEP_MESSAGES,
     max_summary_tokens: int = 2048,
     mode: str = "llm",
     previous_used: Optional[int] = None,
+    active_turn: bool = False,
+    target_tokens: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Compact conversation history, using the active model only in llm mode."""
     record = _load_chat_record(chat_id)
@@ -1344,91 +1599,108 @@ def _compact_chat_context(
             mode = "smart"
         if mode == "smart":
             messages = desktop_app.agent.messages
-            body = messages[1:] if messages and messages[0].get("role") == "system" else messages
+            header_size = int(bool(messages and messages[0].get("role") == "system"))
+            body = messages[header_size:]
             user_indexes = [i for i, message in enumerate(body) if message.get("role") == "user"]
-            # Keep the latest two complete user turns byte-for-byte. During an
-            # active agent run this includes every thought/tool exchange for
-            # the current task, so compaction only rewrites older history.
-            if len(user_indexes) >= 2:
-                cutoff = user_indexes[-2]
-            elif user_indexes:
-                cutoff = user_indexes[-1]
-            else:
-                cutoff = len(body)
+            retained_turns = 1 if active_turn else 2
+            cutoff = user_indexes[-min(retained_turns, len(user_indexes))] if user_indexes else len(body)
+            active_index = getattr(agent, "active_user_message_index", None)
+            if active_turn and active_index is not None and header_size <= active_index < len(messages):
+                cutoff = active_index - header_size
             old = body[:cutoff]
             recent = deepcopy(body[cutoff:])
-            call_metadata: Dict[str, Tuple[str, str]] = {}
-            for message in old:
-                if message.get("role") != "assistant":
-                    continue
-                for call in message.get("tool_calls") or []:
-                    function = call.get("function") if isinstance(call, dict) else {}
-                    if isinstance(function, dict):
-                        call_metadata[str(call.get("id") or "")] = (
-                            str(function.get("name") or "tool"),
-                            str(function.get("arguments") or "{}")[:320],
-                        )
-            tool_result_ids = {
-                str(message.get("tool_call_id") or "")
-                for message in old
-                if message.get("role") == "tool"
-            }
-            summary_lines = []
-            for message in old:
-                role = str(message.get("role") or "")
-                if role == "assistant":
-                    calls = []
-                    for call in message.get("tool_calls") or []:
-                        fn = call.get("function") if isinstance(call, dict) else {}
-                        if isinstance(fn, dict):
-                            name = str(fn.get("name") or "tool")
-                            arguments = str(fn.get("arguments") or "{}")[:320]
-                            if str(call.get("id") or "") not in tool_result_ids:
-                                calls.append(f"[{name}: {arguments} -> no recorded result]")
-                    text = desktop_app.agent._strip_thinking_tags(
-                        _extract_text_from_agent_content(message.get("content"))
-                    )
-                    if calls or text:
-                        summary_lines.extend(calls)
-                        if text:
-                            summary_lines.append("Assistant: " + " ".join(text.splitlines()[:2])[:350])
-                elif role == "user":
-                    text = _extract_text_from_agent_content(message.get("content"))
-                    if text:
-                        summary_lines.append("User: " + " ".join(text.splitlines())[:700])
-                elif role == "tool":
-                    name, arguments = call_metadata.get(
-                        str(message.get("tool_call_id") or ""),
-                        (str(message.get("name") or "tool"), "{}"),
-                    )
-                    output = desktop_app.agent._strip_thinking_tags(
-                        _extract_text_from_agent_content(message.get("content"))
-                    )
-                    outcome = " ".join(line.strip() for line in output.splitlines() if line.strip())[:280]
-                    summary_lines.append(f"[{name}: {arguments} -> {outcome or 'done'}]")
-                elif role == "system":
-                    prior_summary = desktop_app.agent._strip_thinking_tags(
-                        _extract_text_from_agent_content(message.get("content"))
-                    )
-                    if prior_summary:
-                        summary_lines.append("Earlier compacted state: " + " ".join(prior_summary.splitlines())[:4000])
-            smart_summary = ("\n".join(summary_lines[-120:])[:16000]
-                             or "Earlier turns compacted; continue from the recent conversation.")
-            compacted_system = (
-                "## Smart compacted conversation context\n"
-                "Deterministic summary; no model call was used.\n\n" + smart_summary
-            )
-            desktop_app.agent.messages = [messages[0], {"role": "system", "content": compacted_system}, *deepcopy(recent)] if messages and messages[0].get("role") == "system" else [{"role": "system", "content": compacted_system}, *deepcopy(recent)]
+            if not old and not active_turn:
+                return {"ok": False, "reason": "Nothing to summarize", "record": record}
+            smart_summary = _summarize_context_messages(agent, old)
+            header = messages[:header_size]
+
+            def compacted_prefix(summary: str) -> List[Dict[str, Any]]:
+                if not summary:
+                    return header
+                return [*header, {
+                    "role": "system",
+                    "content": "## Compacted conversation context\nEarlier state retained for this task.\n\n" + summary,
+                }]
+
+            prefix = compacted_prefix(smart_summary)
+            agent.messages = prefix + recent
             compacted_used = measure_compacted_tokens()
-            existing_ui = record.get("ui_messages") if isinstance(record.get("ui_messages"), list) else []
-            latest_user_ui = next((deepcopy(item) for item in reversed(existing_ui) if isinstance(item, dict) and item.get("role") == "user"), None)
-            compacted_ui = [{"role": "system", "body": "Контекст компактно сжат алгоритмически, без вызова модели.", "images": []}]
-            if latest_user_ui is not None:
-                compacted_ui.append(latest_user_ui)
-            saved = _save_chat_state(chat_id, ui_messages=compacted_ui)
+            measured = compacted_used if compacted_used is not None else agent._estimate_prompt_tokens()
+            shortened_results: Dict[int, str] = {}
+            folded_steps = False
+            if active_turn and target_tokens and measured >= target_tokens:
+                # Keep the latest user request and all tool-call/result IDs. Shorten
+                # bulky results first so a long single turn can also make room.
+                for limit in (3500, 1200, 400):
+                    for index, message in enumerate(recent):
+                        role = message.get("role")
+                        raw_content = message.get("content")
+                        is_legacy_tool_result = (
+                            index > 0 and role == "user" and isinstance(raw_content, str)
+                            and raw_content.startswith(("Результат ", "Tool result "))
+                        )
+                        if role == "tool" or is_legacy_tool_result:
+                            text = _extract_text_from_agent_content(raw_content)
+                            separator = "\n[… tool result shortened …]\n"
+                            if len(text) > limit + len(separator):
+                                shortened_results.setdefault(index, text[:380] + " … " + text[-380:])
+                                half = limit // 2
+                                message["content"] = text[:half] + separator + text[-half:]
+                        elif message.get("role") == "assistant":
+                            message.pop("reasoning_content", None)
+                            message.pop("reasoning", None)
+                    compacted_used = measure_compacted_tokens()
+                    measured = compacted_used if compacted_used is not None else agent._estimate_prompt_tokens()
+                    if measured < target_tokens:
+                        break
+                if measured >= target_tokens and recent:
+                    # Long tool arguments can dominate even after truncating every
+                    # result. Fold completed steps at assistant boundaries, keeping
+                    # the original user message and the latest full call/result group
+                    # whenever it fits.
+                    first_request = recent[:1]
+                    steps = recent[1:]
+                    latest_step = next((
+                        index for index in range(len(steps) - 1, -1, -1)
+                        if steps[index].get("role") == "assistant"
+                    ), 0)
+                    for cutoff in dict.fromkeys((latest_step, len(steps))):
+                        if not cutoff:
+                            continue
+                        folded_steps = True
+                        smart_summary = _summarize_context_messages(agent, [*old, *steps[:cutoff]])
+                        prefix = compacted_prefix(smart_summary)
+                        recent = [*first_request, *steps[cutoff:]]
+                        agent.messages = prefix + recent
+                        compacted_used = measure_compacted_tokens()
+                        measured = compacted_used if compacted_used is not None else agent._estimate_prompt_tokens()
+                        if measured < target_tokens:
+                            break
+                if measured >= target_tokens and smart_summary:
+                    # Leave as much room as possible for the current user request.
+                    prefix = compacted_prefix(smart_summary[-2000:])
+                    agent.messages = prefix + recent
+                    compacted_used = measure_compacted_tokens()
+                    measured = compacted_used if compacted_used is not None else agent._estimate_prompt_tokens()
+                    if measured >= target_tokens:
+                        prefix = header
+                        agent.messages = prefix + recent
+                        compacted_used = measure_compacted_tokens()
+            if agent.messages == messages or (before_used is not None and compacted_used is not None and compacted_used >= before_used):
+                agent.messages = messages
+                agent._invalidate_context_usage()
+                return {"ok": False, "reason": "В контексте нет данных, которые можно сократить.", "record": record}
+            if active_turn and recent:
+                agent.active_user_message_index = len(prefix)
+            saved = _save_chat_state(chat_id)
+            recent_evidence = [
+                f"Tool result {recent[index].get('name') or recent[index].get('tool_call_id')}: {snippet}"
+                for index, snippet in (shortened_results.items() if not folded_steps else ())
+            ]
+            brief_input = "\n\n".join(filter(None, [smart_summary, "\n".join(recent_evidence)[-6000:]]))
             return {
                 "ok": True,
-                "summary": smart_summary,
+                "summary": brief_input,
                 "record": saved,
                 "kept_messages": len(recent),
                 "mode": "smart",
@@ -1462,37 +1734,13 @@ def _compact_chat_context(
         + "Runtime state:\n" + "\n".join(runtime_text)
         + "\n\nConversation:\n" + transcript
     )
-    payload = {
-        "messages": [
-            {
-                "role": "system",
-                "content": "You produce a reliable state handoff for a coding agent. Keep it factual and compact.",
-            },
-            {"role": "user", "content": summary_prompt},
-        ],
-        "max_tokens": max(256, min(int(max_summary_tokens), 4096)),
-        "temperature": 0.2,
-        "top_p": 0.9,
-        "stream": False,
-    }
     try:
-        response = requests.post(
-            desktop_app.agent.api_url,
-            json=payload,
-            headers={"Content-Type": "application/json"},
-            timeout=(10, 240),
-        )
-        response.raise_for_status()
-        data = response.json()
-        summary = str(
-            (data.get("choices") or [{}])[0].get("message", {}).get("content", "")
-            or data.get("content", "")
-        ).strip()
+        summary = _request_context_brief(agent, [
+            {"role": "system", "content": "Produce a factual state handoff for a coding agent."},
+            {"role": "user", "content": summary_prompt},
+        ], max_summary_tokens)
     except Exception as exc:
-        return {"ok": False, "reason": f"Summarization failed: {exc}", "record": record}
-
-    if not summary:
-        return {"ok": False, "reason": "Model returned an empty summary", "record": record}
+        return {"ok": False, "reason": f"Не удалось получить выжимку: {exc}", "record": record}
 
     compacted_system = (
         "## Compacted conversation context\n"
@@ -1509,19 +1757,7 @@ def _compact_chat_context(
         ]
         compacted_used = measure_compacted_tokens()
 
-    existing_ui = record.get("ui_messages") if isinstance(record.get("ui_messages"), list) else []
-    latest_user_ui = next(
-        (deepcopy(item) for item in reversed(existing_ui) if isinstance(item, dict) and item.get("role") == "user"),
-        None,
-    )
-    compacted_ui = [{
-        "role": "system",
-        "body": "Контекст сжат автоматически. Предыдущая переписка сведена к краткому резюме для продолжения задачи.",
-        "images": [],
-    }]
-    if latest_user_ui is not None:
-        compacted_ui.append(latest_user_ui)
-    saved = _save_chat_state(chat_id, ui_messages=compacted_ui)
+    saved = _save_chat_state(chat_id)
     return {
         "ok": True,
         "summary": summary,
@@ -1536,86 +1772,75 @@ def _compact_chat_context(
 def _cascade_compact_active_context(
     chat_id: str,
     used: int,
+    target_tokens: int,
     phase_callback: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+    algorithm_only: bool = False,
 ) -> Dict[str, Any]:
-    """Compact old turns algorithmically, then brief that compact log with the active model."""
+    """Reduce the context deterministically and optionally ask the model for a brief."""
     agent = desktop_app.agent
-    current_messages = getattr(agent, "messages", [])
-    body = current_messages[1:] if current_messages and current_messages[0].get("role") == "system" else current_messages
-    user_indexes = [index for index, message in enumerate(body) if message.get("role") == "user"]
-    old_cutoff = user_indexes[-2] if len(user_indexes) >= 2 else (user_indexes[-1] if user_indexes else len(body))
-    if not body[:old_cutoff]:
-        return {
-            "ok": False,
-            "reason": "В истории нет старых ходов для сжатия; мысли и шаги текущей задачи оставлены нетронутыми.",
-        }
     result = _compact_chat_context(
         chat_id,
         keep_last_n=AUTO_COMPACTION_KEEP_MESSAGES,
         max_summary_tokens=2048,
         mode="smart",
         previous_used=used,
+        active_turn=True,
+        target_tokens=target_tokens,
     )
-    if not result.get("ok"):
+    if not result.get("ok") or algorithm_only:
         return result
 
     algorithm_log = str(result.get("summary") or "").strip()
-    if not algorithm_log:
-        result["brief_warning"] = "Алгоритмическая выжимка пуста; сохранён исходный компактный контекст."
+    if not algorithm_log or agent.stop_requested():
         return result
 
     if callable(phase_callback):
         phase_callback("brief", {"algorithm_chars": len(algorithm_log)})
 
-    payload = {
-        "messages": [
-            {
+    try:
+        brief = _request_context_brief(agent, [
+            {"role": "system", "content": (
+                "Составь техническую выжимку для продолжения работы. "
+                "Укажи цель, изменённые файлы, результаты, ошибки и ближайший следующий шаг. "
+                "Сохрани точные пути и имена. Верни только выжимку, до 400 токенов."
+            )},
+            {"role": "user", "content": algorithm_log},
+        ], 1536, report=phase_callback)
+
+        if agent.stop_requested():
+            return result
+        with chat_lock:
+            algorithm_messages = agent.messages
+            summary_index = 1 if algorithm_messages and algorithm_messages[0].get("role") == "system" else 0
+            replaces_summary = (
+                summary_index < len(algorithm_messages)
+                and algorithm_messages[summary_index].get("role") == "system"
+            )
+            summary_message = {
                 "role": "system",
                 "content": (
-                    "Составь краткую техническую выжимку для продолжения работы coding-агента. "
-                    "Отвечай на языке исходного журнала, строго тремя разделами: "
-                    "1) Главная цель задачи; 2) Изменённые файлы и что сделано; "
-                    "3) Текущая точка остановки и оставшиеся ошибки/следующий шаг. "
-                    "Сохраняй важные пути, имена символов и точные тексты ошибок. "
-                    "Не добавляй выдуманных сведений. Не более 400 токенов."
+                    "## Compacted task brief\n"
+                    "Historical context for the active task.\n\n" + brief
                 ),
-            },
-            {"role": "user", "content": algorithm_log},
-        ],
-        "max_tokens": 448,
-        "temperature": 0.1,
-        "top_p": 0.9,
-        "stream": False,
-    }
-    try:
-        response = requests.post(
-            agent.api_url,
-            json=payload,
-            headers={"Content-Type": "application/json"},
-            timeout=(8, 180),
-        )
-        response.raise_for_status()
-        data = response.json()
-        brief = str(
-            (data.get("choices") or [{}])[0].get("message", {}).get("content", "")
-            or data.get("content", "")
-        ).strip()
-        brief = agent._strip_thinking_tags(brief)
-        if not brief:
-            raise ValueError("Активная модель вернула пустую выжимку")
-
-        with chat_lock:
-            summary_index = 1 if agent.messages and agent.messages[0].get("role") == "system" else 0
-            if summary_index >= len(agent.messages) or agent.messages[summary_index].get("role") != "system":
-                agent.messages.insert(summary_index, {"role": "system", "content": ""})
-            agent.messages[summary_index]["content"] = (
-                "## Compacted task brief\n"
-                "Technical handoff generated by the active model; preserve these facts when continuing.\n\n"
-                + brief
-            )
+            }
+            agent.messages = [
+                *algorithm_messages[:summary_index],
+                summary_message,
+                *algorithm_messages[summary_index + int(replaces_summary):],
+            ]
             agent._invalidate_context_usage()
-            exact_after = agent.get_exact_context_usage()
-            compacted_used = max(0, int(exact_after.get("used"))) if isinstance(exact_after, dict) else None
+            try:
+                exact_after = agent.get_exact_context_usage()
+                compacted_used = max(0, int(exact_after["used"])) if exact_after else None
+            except Exception:
+                compacted_used = None
+            measured = compacted_used if compacted_used is not None else agent._estimate_prompt_tokens()
+            if target_tokens and measured >= target_tokens:
+                agent.messages = algorithm_messages
+                agent._invalidate_context_usage()
+                return result
+            if not replaces_summary and agent.active_user_message_index is not None:
+                agent.active_user_message_index += 1
         result["record"] = _save_chat_state(chat_id)
         result["summary"] = brief
         result["compacted_used"] = compacted_used
@@ -1765,7 +1990,7 @@ def _fallback_ui_messages_from_agent_messages(agent_messages: Optional[List[Dict
                     pending_tools[tool_id] = tool_entry
                 thinking["toolCount"] = len([item for item in thinking["timeline"] if item.get("type") == "tool"])
 
-            body = _extract_text_from_agent_content(entry.get("content"))
+            body, _ = split_markup(_extract_text_from_agent_content(entry.get("content")))
             if body.strip():
                 fallback.append({"role": "assistant", "body": body, "images": []})
                 current_thinking = None
@@ -1803,7 +2028,7 @@ def _has_incomplete_ui_tail(ui_messages: List[Dict[str, Any]]) -> bool:
     if not ui_messages:
         return False
     tail = ui_messages[-1]
-    if tail.get("role") == "assistant" and not str(tail.get("body") or "").strip():
+    if tail.get("role") == "assistant" and not str(tail.get("body") or "").strip() and not (tail.get("change_review") or tail.get("attachments")):
         return True
     if tail.get("role") == "thinking" and str(tail.get("mode") or "") != "done":
         return True
@@ -1814,6 +2039,7 @@ def _has_incomplete_ui_tail(ui_messages: List[Dict[str, Any]]) -> bool:
             and str(previous.get("mode") or "") != "done"
             and tail.get("role") == "assistant"
             and not str(tail.get("body") or "").strip()
+            and not tail.get("attachments")
         )
     return False
 
@@ -1832,6 +2058,42 @@ def _ui_restore_score(ui_messages: List[Dict[str, Any]]) -> int:
     return score
 
 
+def _restore_missing_work_logs(messages, fallback):
+    """Restore old phone turns whose UI stored only the final response."""
+    turns = {}
+    user = None
+    activity = []
+    for entry in fallback:
+        if entry["role"] == "user":
+            user = entry["body"].strip()
+            activity = []
+        elif entry["role"] == "thinking":
+            activity.append(entry)
+        elif entry["role"] == "assistant" and user and activity:
+            key = (user, entry["body"].strip())
+            turns.setdefault(key, []).append(activity)
+            activity = []
+    if not turns:
+        return messages
+
+    restored = []
+    user = None
+    has_activity = False
+    for entry in messages:
+        if entry["role"] == "user":
+            user = entry["body"].strip()
+            has_activity = False
+        elif entry["role"] == "thinking":
+            has_activity = True
+        elif entry["role"] == "assistant" and not has_activity:
+            matches = turns.get((user, entry["body"].strip()), [])
+            if len(matches) == 1:
+                restored.extend(matches[0])
+                has_activity = True
+        restored.append(entry)
+    return restored
+
+
 def _normalize_ui_messages(
     ui_messages: Optional[List[Dict[str, Any]]],
     agent_messages: Optional[List[Dict[str, Any]]] = None,
@@ -1842,6 +2104,21 @@ def _normalize_ui_messages(
             continue
 
         role = str(entry.get("role") or "system").strip().lower() or "system"
+        legacy_notice = role == "system" and str(entry.get("body") or "").startswith((
+            "Контекст сжат автоматически. Предыдущая переписка", "Контекст компактно сжат алгоритмически",
+            "Старая история алгоритмически свёрнута.", "Контекст сжат и свёрнут в краткую выжимку.",
+            "Контекст сжат алгоритмически. Jarvis", "Токенизатор подтвердил сокращение контекста",
+        ))
+        if role == "compaction" or legacy_notice:
+            outcome = entry.get("outcome")
+            if legacy_notice:
+                outcome = "algorithm" if "алгоритмически" in str(entry.get("body") or "") else "done"
+            normalized.append({
+                "role": "compaction",
+                "outcome": outcome if outcome in ("done", "algorithm", "error", "interrupted") else "interrupted",
+                "detail": str(entry.get("detail") or "")[:300],
+            })
+            continue
         if role == "thinking":
             normalized.append({
                 "role": "thinking",
@@ -1863,13 +2140,16 @@ def _normalize_ui_messages(
 
         images = entry.get("images") if isinstance(entry.get("images"), list) else []
         body = str(entry.get("body") or entry.get("content") or entry.get("text") or "")
-        if role in {"assistant", "system", "tool"} and not body.strip() and not images:
+        attachments = normalize_items(entry.get("attachments")) if role == "assistant" else []
+        if role in {"assistant", "system", "tool"} and not body.strip() and not images and not attachments and not entry.get("change_review"):
             continue
         entry_out = {
             "role": role,
             "body": body,
             "images": [str(image) for image in images if isinstance(image, str) and image.strip()],
         }
+        if attachments:
+            entry_out["attachments"] = attachments
         change_review = entry.get("change_review")
         if role == "assistant" and isinstance(change_review, dict):
             review_files: List[Dict[str, Any]] = []
@@ -1899,8 +2179,11 @@ def _normalize_ui_messages(
         normalized.append(entry_out)
 
     fallback = _fallback_ui_messages_from_agent_messages(agent_messages)
-    if normalized and not _has_incomplete_ui_tail(normalized):
-        return normalized
+    if normalized and (
+        any(entry["role"] == "compaction" or entry.get("attachments") for entry in normalized)
+        or not _has_incomplete_ui_tail(normalized)
+    ):
+        return _restore_missing_work_logs(normalized, fallback)
     if fallback and _ui_restore_score(fallback) >= _ui_restore_score(normalized):
         return fallback
     return normalized
@@ -2358,7 +2641,14 @@ def _load_chat_record(chat_id: str) -> Dict[str, Any]:
 
     agent_messages = _normalize_agent_messages(data.get("agent_messages"))
     ui_messages = _normalize_ui_messages(data.get("ui_messages"), agent_messages)
-    reasoning_backfilled = _backfill_reasoning_from_ui(ui_messages, agent_messages)
+    reasoning_backfilled = not any(
+        entry["role"] == "compaction" for entry in ui_messages
+    ) and not any(
+        message.get("role") == "system" and str(message.get("content") or "").startswith(
+            ("## Compacted ", "## Smart compacted ")
+        )
+        for message in agent_messages[1:]
+    ) and _backfill_reasoning_from_ui(ui_messages, agent_messages)
     data["id"] = _safe_chat_id(data.get("id") or chat_id)
     data["ui_messages"] = ui_messages
     data["agent_messages"] = agent_messages
@@ -2398,8 +2688,15 @@ def _write_chat_record(record: Dict[str, Any]) -> Dict[str, Any]:
         record["last_message_at"] = str(record.get("last_message_at") or record["updated_at"])
 
     path = _chat_file_path(record["id"])
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(record, fh, ensure_ascii=False, indent=2)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=CHAT_STORAGE_DIR, delete=False) as fh:
+            temporary = fh.name
+            json.dump(record, fh, ensure_ascii=False, indent=2)
+        os.replace(temporary, path)
+    finally:
+        if temporary and os.path.exists(temporary):
+            os.unlink(temporary)
     return record
 
 
@@ -2544,6 +2841,7 @@ def _delete_chat(chat_id: str) -> None:
         raise HTTPException(status_code=404, detail="Chat not found")
 
     os.remove(path)
+    shutil.rmtree(_chat_attachment_directory(chat_id), ignore_errors=True)
     if active_chat_id == _safe_chat_id(chat_id):
         active_chat_id = None
 
@@ -2911,11 +3209,11 @@ def _extract_context_capacity() -> int:
     return default_capacity
 
 
-def _build_context_payload() -> Dict[str, Any]:
+def _build_context_payload(*, query_tokenizer: bool = True) -> Dict[str, Any]:
     capacity = _extract_context_capacity()
     exact_usage = None
     agent = desktop_app.agent
-    if getattr(agent, "_active_stream_response", None) is None:
+    if query_tokenizer and getattr(agent, "_active_stream_response", None) is None:
         try:
             exact_usage = agent.get_exact_context_usage()
         except Exception:
@@ -2939,7 +3237,7 @@ def _build_context_payload() -> Dict[str, Any]:
             exact_used = None
 
     is_exact = exact_used is not None
-    used = exact_used if is_exact else 0
+    used = exact_used if is_exact else agent._estimate_prompt_tokens()
     free = max(capacity - used, 0)
     ratio = (used / capacity) if capacity else 0.0
     return {
@@ -2949,7 +3247,7 @@ def _build_context_payload() -> Dict[str, Any]:
         "free": free,
         "usage_ratio": ratio,
         "exact": is_exact,
-        "source": exact_usage.get("source", "server_tokenizer") if is_exact and isinstance(exact_usage, dict) else "tokenizer_unavailable",
+        "source": exact_usage.get("source", "server_tokenizer") if is_exact else "local_estimate",
     }
 def _image_file_to_data_url(path: Optional[str]) -> Optional[str]:
     if not path or not os.path.isfile(path):
@@ -2990,12 +3288,21 @@ def _make_json_safe(value: Any) -> Any:
 
 
 class WebStreamBridge:
-    def __init__(self):
+    def __init__(self, chat_id=None, task="", phone_owner=None):
+        self.chat_id = chat_id
+        self.phone_owner = phone_owner
+        self.phone_run_id = uuid.uuid4().hex
+        self.phone_event_lock = threading.Lock()
+        self.phone_events = []
+        self.phone_sequence = 0
+        self.phone_prompt = None
+        self.phone_activity = {"task": task[:240], "phase": "starting"}
         self.events: "queue.Queue[Dict[str, Any]]" = queue.Queue()
         self.originals: Dict[str, Any] = {}
         self.had_output = False
         self.last_content = ""
         self.last_content_clean = ""
+        self.attachments = []
         self.last_thinking = ""
         self.last_timings: Optional[Dict[str, Any]] = None
         self.tool_events: Dict[tuple, threading.Event] = {}
@@ -3003,6 +3310,38 @@ class WebStreamBridge:
 
     def push(self, event: str, **payload):
         push_start = time.time()
+        if event == "final":
+            content, paths = split_markup(payload.get("content") or "")
+            clean, clean_paths = split_markup(payload.get("content_clean") or "")
+            requested = paths or clean_paths
+            if requested and self.chat_id:
+                self.attachments = retain_files(_chat_attachment_directory(self.chat_id), requested)
+                if len(self.attachments) < len(set(requested)):
+                    content = f"{content.rstrip()}\n\nНекоторые вложения не удалось прикрепить.".strip()
+            payload.update(content=content, content_clean=clean or content, attachments=self.attachments)
+        if event == "user_prompt":
+            self.phone_prompt = {"id": payload["prompt_id"], "question": str(payload["question"])[:1500]}
+        elif event == "user_prompt_close":
+            self.phone_prompt = None
+        phase = {
+            "prompt_progress": "prefill", "generation_start": "thinking", "thinking_delta": "thinking",
+            "tool_call": "tool", "tool_call_start": "tool", "tool_result": "thinking",
+            "content_delta": "answer", "context_compaction_start": "compaction",
+            "context_compaction_phase": "compaction", "context_compaction_done": "thinking",
+            "context_compaction_error": "thinking", "final": "finishing",
+        }.get(event)
+        if phase:
+            activity = {"task": self.phone_activity["task"], "phase": phase}
+            for name in ("processed", "total", "tokens"):
+                if isinstance(payload.get(name), int):
+                    activity[name] = payload[name]
+            if phase == "tool":
+                tool = str(payload.get("tool_name") or "")
+                if re.fullmatch(r"[a-zA-Z0-9_]{1,70}", tool):
+                    activity["tool"] = tool
+            self.phone_activity = activity
+        elif event == "generation_usage" and isinstance(payload.get("tokens"), int):
+            self.phone_activity = {**self.phone_activity, "tokens": payload["tokens"]}
         if event == "content_delta":
             self.last_content = payload.get("content", self.last_content) or self.last_content
         elif event == "thinking_delta":
@@ -3010,12 +3349,20 @@ class WebStreamBridge:
         elif event == "thinking_block":
             self.last_thinking = payload.get("content", self.last_thinking) or self.last_thinking
         elif event == "final":
-            self.last_content = payload.get("content", self.last_content) or self.last_content
-            self.last_content_clean = payload.get("content_clean", self.last_content) or self.last_content
+            self.last_content = payload["content"] if self.attachments else payload["content"] or self.last_content
+            self.last_content_clean = payload["content_clean"] or self.last_content
             self.last_timings = payload.get("timings")
         if event in {"thinking_delta", "thinking_block", "content_delta", "tool_call", "tool_result", "final"}:
             self.had_output = True
         item = _make_json_safe({"event": event, **payload})
+        if event in _PHONE_STREAM_EVENTS:
+            with self.phone_event_lock:
+                self.phone_sequence += 1
+                if self.phone_events and self.phone_events[-1][1]["event"] == event and event in {
+                    "thinking_delta", "content_delta", "generation_usage", "prompt_progress", "context_compaction_phase",
+                }:
+                    self.phone_events.pop()
+                self.phone_events.append((self.phone_sequence, item))
         self.events.put(item)
         if event in {"content_delta", "thinking_delta"}:
             try:
@@ -3085,13 +3432,17 @@ class WebStreamBridge:
 
         def update_response(state, chunk):
             state["buffer"] += chunk
-            self.push("content_delta", delta=chunk, content=state["buffer"])
+            visible, _ = split_markup(state["buffer"], streaming=True)
+            previous = state.get("visible", "")
+            if visible != previous:
+                state["visible"] = visible
+                self.push("content_delta", delta=visible[len(previous):], content=visible)
 
         def finish_response(state):
             return state.get("buffer", "") if state else ""
 
-        def print_prompt_progress(percent):
-            self.push("prompt_progress", percent=int(percent))
+        def print_prompt_progress(percent, processed=None, total=None, cached=None):
+            self.push("prompt_progress", percent=percent, processed=processed, total=total, cached=cached)
 
         def print_decode_progress(percent):
             self.push("decode_progress", percent=int(percent))
@@ -3538,12 +3889,15 @@ def api_create_chat(request: CreateChatRequest):
 
 @app.get("/api/chats/{chat_id}")
 def api_get_chat(chat_id: str):
-    record = _activate_chat(chat_id)
+    with active_stream_lock:
+        busy = active_stream_bridge is not None
+    record = _load_chat_record(chat_id) if busy else _activate_chat(chat_id)
     return {
         "ok": True,
         "chat": {
             **_chat_summary(record),
             "ui_messages": record.get("ui_messages", []),
+            "phone_revision": phone_chat_updates.get(chat_id),
         },
         "active_chat_id": record["id"],
     }
@@ -3571,12 +3925,42 @@ def api_delete_chat(chat_id: str):
 
 @app.put("/api/chats/{chat_id}/state")
 def api_save_chat_state(chat_id: str, request: ChatStateRequest):
-    record = _save_chat_state(chat_id, ui_messages=request.ui_messages, title=request.title)
+    with active_stream_lock:
+        bridge = active_stream_bridge
+        if bridge and bridge.phone_owner and bridge.chat_id == chat_id:
+            raise HTTPException(status_code=409, detail="Чат открыт в активной задаче с телефона.")
+        if phone_chat_updates.get(chat_id) != request.phone_revision:
+            raise HTTPException(status_code=409, detail="Чат обновился с телефона.")
+    with chat_lock:
+        if phone_chat_updates.get(chat_id) != request.phone_revision:
+            raise HTTPException(status_code=409, detail="Чат обновился с телефона.")
+        record = _save_chat_state(chat_id, ui_messages=request.ui_messages, title=request.title)
     return {
         "ok": True,
         "chat": _chat_summary(record),
         "active_chat_id": record["id"],
     }
+
+
+@app.get("/api/chats/{chat_id}/attachments/{attachment_id}")
+def api_read_chat_attachment(chat_id: str, attachment_id: str, offset: int = 0):
+    return _chat_attachment_chunk(chat_id, attachment_id, offset)
+
+
+@app.post("/api/chats/{chat_id}/attachments/{attachment_id}/open")
+def api_open_chat_attachment(chat_id: str, attachment_id: str, request: Request):
+    _require_local_phone_settings(request)
+    file = _chat_attachment_path(chat_id, attachment_id)
+    try:
+        if IS_MACOS:
+            subprocess.run(["open", str(file)], check=True, timeout=15, capture_output=True)
+        elif sys.platform == "win32":
+            os.startfile(str(file))
+        else:
+            subprocess.run(["xdg-open", str(file)], check=True, timeout=15, capture_output=True)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise HTTPException(409, "Не удалось открыть файл в системе.") from error
+    return {"ok": True}
 
 
 @app.post("/api/chats/{chat_id}/edit-message")
@@ -3624,34 +4008,43 @@ def api_summarize_chat(chat_id: str, request: SummarizeChatRequest):
     if mode not in {"smart", "llm"}:
         raise HTTPException(status_code=400, detail="Режим должен быть smart или llm.")
     chat_id = _safe_chat_id(chat_id)
-    _activate_chat(chat_id)
-
     with active_stream_lock:
         if active_stream_bridge is not None:
-            raise HTTPException(status_code=409, detail="Generation is in progress. Please stop it first.")
+            raise HTTPException(status_code=409, detail="Дождитесь завершения текущего ответа.")
 
     if mode == "llm" and not desktop_app.agent.check_health():
         raise HTTPException(status_code=503, detail="LLM server is offline. Start a model first.")
 
-    result = _compact_chat_context(
-        chat_id,
-        keep_last_n=request.keep_last_n,
-        max_summary_tokens=request.max_summary_tokens,
-        mode=mode,
-    )
-    if not result.get("ok"):
-        reason = result.get("reason") or "Summarization failed"
-        status_code = 400 if reason == "Nothing to summarize" else 502
-        raise HTTPException(status_code=status_code, detail=reason)
-    record = result["record"]
-
+    with chat_lock:
+        previous_chat_id = active_chat_id
+        _activate_chat(chat_id)
+        try:
+            result = _compact_chat_context(
+                chat_id,
+                keep_last_n=request.keep_last_n,
+                max_summary_tokens=request.max_summary_tokens,
+                mode=mode,
+            )
+            if not result.get("ok"):
+                reason = result.get("reason") or "Не удалось сжать контекст."
+                if reason == "Nothing to summarize":
+                    raise HTTPException(status_code=400, detail="В чате пока нет старых сообщений для сжатия.")
+                raise HTTPException(status_code=502, detail=reason)
+            record = _save_chat_state(chat_id, ui_messages=[
+                *result["record"].get("ui_messages", []),
+                {"role": "compaction", "outcome": "algorithm" if mode == "smart" else "done"},
+            ])
+        finally:
+            if previous_chat_id and previous_chat_id != chat_id:
+                _activate_chat(previous_chat_id)
     return {
         "ok": True,
         "summary": result["summary"],
         "mode": result.get("mode", mode),
         "chat": _chat_summary(record),
-        "active_chat_id": record["id"],
+        "active_chat_id": active_chat_id,
     }
+
 
 
 @app.get("/api/settings/compaction")
@@ -3995,15 +4388,388 @@ def api_set_tts(request: TTSSettingsRequest):
 
 
 def _web_search_settings_payload() -> Dict[str, Any]:
-    """Текущее состояние настройки Google-поиска для UI (ключ маскируется)."""
-    from jarvis_tools.web_search_settings import get_google_api_key, mask_api_key
+    from jarvis_tools.web_search_settings import get_brave_search_settings, mask_api_key
 
-    api_key = get_google_api_key()
+    enabled, api_key = get_brave_search_settings()
     return {
-        "configured": bool(api_key),
-        "google_api_key_masked": mask_api_key(api_key) if api_key else "",
-        "note": "Поиск идёт через Google Search API (Gemini grounding). Без ключа — прежняя цепочка провайдеров.",
+        "brave": {
+            "enabled": enabled,
+            "configured": bool(api_key),
+            "api_key_masked": mask_api_key(api_key) if api_key else "",
+        },
     }
+
+
+@lru_cache(maxsize=1)
+def _phone_chat_summaries(directory, files):
+    return _list_chat_summaries()
+
+
+def _phone_desktop_snapshot(chat_id, revision, owner=None):
+    """Read a bounded mobile projection without activating or editing desktop chats."""
+    with active_stream_lock:
+        bridge = active_stream_bridge
+    working_chat = bridge.chat_id if bridge else None
+    chats = _phone_chat_list()
+    summaries = [{"id": chat["id"], "title": str(chat["title"])[:100]} for chat in chats[:30]]
+    if working_chat and all(chat["id"] != working_chat for chat in summaries):
+        active = next((chat for chat in chats if chat["id"] == working_chat), None)
+        if active:
+            summaries.insert(0, {"id": active["id"], "title": str(active["title"])[:100]})
+    result = {"chats": summaries, "working_chat": working_chat, "busy": bridge is not None, "activity": bridge.phone_activity if bridge else None}
+    if chat_id == "":
+        chat_id = working_chat or active_chat_id or (summaries[0]["id"] if summaries else None)
+    if not chat_id or not isinstance(chat_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{6,64}", chat_id):
+        return result
+
+    path = _chat_file_path(chat_id)
+    try:
+        stamp = str(os.stat(path).st_mtime_ns)
+        summary = next((chat for chat in summaries if chat["id"] == chat_id), None)
+        record = _load_chat_record(chat_id) if revision != stamp or summary is None else None
+    except (OSError, ValueError, HTTPException):
+        return result
+    result.update({"chat_id": chat_id, "revision": stamp, "title": str((record or summary)["title"])[:100]})
+    if revision != stamp:
+        messages = []
+        total = 0
+        for entry in reversed(record["ui_messages"]):
+            role = entry.get("role")
+            if role not in {"user", "assistant", "compaction"}:
+                continue
+            content = "Контекст сжат" if role == "compaction" else str(entry.get("body") or "")
+            if not content:
+                continue
+            if len(content) > 1600:
+                content = content[:1600] + "…"
+            size = len(json.dumps(content, ensure_ascii=False).encode("utf-8"))
+            if total + size > 7200 or len(messages) >= 24:
+                break
+            total += size
+            messages.append({"role": role, "text": content})
+        result["messages"] = list(reversed(messages))
+    if chat_id == active_chat_id:
+        usage = _build_context_payload(query_tokenizer=False)
+        result["context"] = {key: usage[key] for key in ("used", "capacity", "free", "exact")}
+        plan = desktop_app.agent.active_plan
+    else:
+        plan = None
+    if isinstance(plan, dict) and isinstance(plan.get("steps"), list):
+        steps = [
+            {"text": str(step.get("description") or "")[:95], "done": step.get("status") == "done"}
+            for step in plan["steps"][:10] if isinstance(step, dict)
+        ]
+        result["plan"] = {"title": str(plan.get("title") or "")[:100], "steps": steps}
+    if bridge and chat_id == working_chat:
+        result["prompt"] = bridge.phone_prompt if bridge.phone_owner == owner else None
+        result["live"] = bridge.last_content[-1400:]
+    return result
+
+
+def _phone_agent_action(owner, action, prompt_id=None, answer=None):
+    with active_stream_lock:
+        bridge = active_stream_bridge
+        if bridge is None or bridge.phone_owner != owner:
+            return
+        if action == "stop":
+            desktop_app.agent.request_stop()
+            cancel_all_user_prompts()
+        elif bridge.phone_prompt and prompt_id == bridge.phone_prompt["id"]:
+            api_user_response(UserResponseRequest(prompt_id=prompt_id, answer=answer))
+
+
+def _phone_agent_run(owner, chat_id, message, send):
+    try:
+        response = _chat_stream(ChatRequest(message=message, chat_id=chat_id), phone_owner=owner)
+        async def consume():
+            async for chunk in response.body_iterator:
+                data = json.loads(chunk.removeprefix("data: "))
+                event = data["event"]
+                if event == "phone_started":
+                    send("started", data["chat_id"])
+                elif event == "error":
+                    send("error", str(data.get("message") or "Не удалось выполнить задачу.")[:350])
+                elif event == "done":
+                    send("done")
+        asyncio.run(consume())
+    except HTTPException as error:
+        send("error", str(error.detail)[:350])
+
+
+def _phone_turn_history(bridge, changes):
+    """Materialize the visible work log even when the phone disconnects."""
+    history = []
+    timeline = []
+    tools = {}
+    thought = None
+    tokens = 0
+    compaction = None
+    for _, event in bridge.phone_events:
+        kind = event["event"]
+        if kind in {"thinking_delta", "thinking_block"} and event.get("content"):
+            if thought is None:
+                thought = {"id": f"thought-{len(timeline)}", "type": "thought", "completed": True}
+                timeline.append(thought)
+            thought["content"] = event["content"]
+            if kind == "thinking_block":
+                thought = None
+        elif kind == "generation_start":
+            thought = None
+            tokens = 0
+        elif kind == "generation_usage":
+            tokens = event.get("tokens") or tokens
+        elif kind == "tool_call":
+            thought = None
+            tool_id = event.get("tool_call_id") or (event.get("tool_name"), event.get("iteration"))
+            tool = {"id": str(tool_id), "type": "tool", "name": event.get("tool_name") or "tool",
+                    "argsFormatted": _format_tool_payload_for_ui(event.get("args")),
+                    "resultFormatted": "Результат не получен", "status": "error"}
+            timeline.append(tool)
+            tools[tool_id] = tool
+        elif kind == "tool_result":
+            tool_id = event.get("tool_call_id") or (event.get("tool_name"), event.get("iteration"))
+            if tool_id in tools:
+                success = bool(event.get("success"))
+                tools[tool_id].update(
+                    success=success, status="success" if success else "error",
+                    resultFormatted=_format_tool_payload_for_ui(event.get("data") if success else event.get("error")),
+                    images=event.get("images") or [],
+                )
+        elif kind == "context_compaction_start":
+            compaction = {"role": "compaction", "outcome": "interrupted", "detail": ""}
+            history.append(compaction)
+        elif kind == "context_compaction_done" and compaction:
+            detail = ""
+            if event.get("exact") and event.get("used") and event.get("previous_used"):
+                detail = f'{event["previous_used"]:,} → {event["used"]:,} ток.'.replace(",", " ")
+            compaction.update(outcome="done" if event.get("briefed") else "algorithm", detail=detail)
+        elif kind == "context_compaction_error" and compaction:
+            compaction.update(outcome="error", detail=event.get("message") or "")
+    content = bridge.last_content_clean or bridge.last_content
+    if timeline or tokens or content:
+        estimated = (len(content.encode("utf-8")) + 3) // 4
+        history.append({"role": "thinking", "timeline": timeline, "mode": "done",
+                        "stepTokens": tokens or estimated, "stepTokensExact": bool(tokens)})
+    if content.strip() or changes or bridge.attachments:
+        history.append({"role": "assistant", "body": content, "change_review": changes, "attachments": bridge.attachments})
+    return history
+
+
+def _phone_stream_page(run_id, after, owner=None):
+    with active_stream_lock:
+        bridge = phone_streams.get(run_id)
+    if bridge is None:
+        return {"events": [], "cursor": after, "waiting": True}
+    if owner and bridge.phone_owner and bridge.phone_owner != owner:
+        raise HTTPException(403, "Этот запуск принадлежит другой сессии.")
+    with bridge.phone_event_lock:
+        events = [(seq, item) for seq, item in bridge.phone_events if seq > after][:40]
+    return {"events": [item for _, item in events], "cursor": events[-1][0] if events else after}
+
+
+def _phone_chat_list():
+    _ensure_chat_storage_dir()
+    with os.scandir(CHAT_STORAGE_DIR) as entries:
+        files = []
+        for entry in entries:
+            if entry.name.endswith(".json"):
+                try:
+                    files.append((entry.name, entry.stat().st_mtime_ns))
+                except FileNotFoundError:
+                    continue
+    return _phone_chat_summaries(CHAT_STORAGE_DIR, tuple(sorted(files)))
+
+
+def _phone_ui_action(owner, operation, args, agent_enabled):
+    """Dispatch explicit mobile operations, with no forwarding to the desktop HTTP API."""
+    if operation == "events":
+        return _phone_stream_page(str(args.get("run") or ""), max(0, int(args.get("cursor") or 0)), owner)
+    if operation == "attachment":
+        return _chat_attachment_chunk(str(args.get("chat") or ""), str(args.get("id") or ""), int(args.get("offset") or 0))
+    if operation == "chats":
+        return {"ok": True, "chats": _phone_chat_list(), "active_chat_id": active_chat_id,
+                "agent_enabled": agent_enabled,
+                "llama_server_online": desktop_app.agent.check_health(),
+                **_selected_preset_payload()}
+    if operation == "read":
+        chat_id = _safe_chat_id(args.get("chat"))
+        record = _load_chat_record(chat_id)
+        return {"ok": True, "chat": {**_chat_summary(record), "ui_messages": record["ui_messages"],
+                                     "phone_revision": str(os.stat(_chat_file_path(chat_id)).st_mtime_ns)}}
+    if operation == "updates":
+        chat_id = args.get("chat")
+        with active_stream_lock:
+            bridge = active_stream_bridge
+        working = bridge.chat_id if bridge else None
+        result = {"working_chat": working, "updates": {},
+                  "run": bridge.phone_run_id if working and working == chat_id else None,
+                  "chats": _phone_chat_list()}
+        if chat_id:
+            path = _chat_file_path(_safe_chat_id(chat_id))
+            try:
+                stamp = str(os.stat(path).st_mtime_ns)
+                if stamp != args.get("revision"):
+                    record = _load_chat_record(chat_id)
+                    result["chat"] = {**_chat_summary(record), "ui_messages": record["ui_messages"], "revision": stamp}
+            except (FileNotFoundError, HTTPException):
+                result["deleted"] = True
+        return result
+    if operation == "context":
+        if args.get("chat") != active_chat_id:
+            record = _load_chat_record(_safe_chat_id(args["chat"])) if args.get("chat") else None
+            capacity = _build_context_payload(query_tokenizer=False).get("capacity", 0)
+            used = desktop_app.agent._estimate_prompt_tokens(record["agent_messages"]) if record else 0
+            return {"ok": True, "used": used, "capacity": capacity, "free": max(0, capacity - used), "exact": False}
+        return {"ok": True, **_build_context_payload(query_tokenizer=False)}
+    if operation == "plan":
+        chat_id = args.get("chat")
+        if chat_id == active_chat_id:
+            return {"ok": True, "active_plan": desktop_app.agent.active_plan}
+        record = _load_chat_record(_safe_chat_id(chat_id)) if chat_id else None
+        return {"ok": True, "active_plan": record["runtime_state"].get("active_plan") if record else None}
+    if operation == "changes":
+        review = get_change_review(str(args.get("session") or ""), None)
+        if review is None:
+            raise HTTPException(404, "Доступны изменения последнего цикла")
+        return review
+    if not agent_enabled:
+        raise HTTPException(403, "Разрешите управление агентом с телефона в настройках Jarvis на Mac.")
+    if operation in {"stop", "answer"}:
+        with active_stream_lock:
+            bridge = active_stream_bridge
+            if not bridge or bridge.chat_id != args.get("chat") or (bridge.phone_owner and bridge.phone_owner != owner):
+                raise HTTPException(409, "В выбранном чате нет доступной задачи.")
+            if operation == "stop":
+                desktop_app.agent.request_stop()
+                cancel_all_user_prompts()
+            elif bridge.phone_prompt and args.get("prompt_id") == bridge.phone_prompt["id"]:
+                api_user_response(UserResponseRequest.model_validate(args))
+            else:
+                raise HTTPException(409, "Вопрос уже закрыт.")
+        return {"ok": True}
+    with active_stream_lock:
+        if active_stream_bridge is not None:
+            raise HTTPException(409, "Jarvis уже выполняет задачу.")
+    if operation == "start":
+        run_id = uuid.uuid4().hex
+        response = _chat_stream(ChatRequest(message=args.get("message") or "", images=args.get("images") or [],
+                                            chat_id=_safe_chat_id(args["chat"]) if args.get("chat") else None,
+                                            edited=args.get("edited") is True),
+                                phone_owner=owner, run_id=run_id)
+
+        async def consume():
+            async for _ in response.body_iterator:
+                pass
+
+        threading.Thread(target=lambda: asyncio.run(consume()), daemon=True).start()
+        return {"ok": True, "run": run_id}
+    if operation == "create":
+        return api_create_chat(CreateChatRequest())
+    if operation == "rollback":
+        request = RollbackChangeRequest.model_validate(args)
+        with chat_lock:
+            file, message = apply_file_change(request.session_id, request.path, request.action, None)
+            if file is None:
+                raise HTTPException(409, message)
+            chat_id = args.get("chat")
+            if chat_id:
+                record = _load_chat_record(_safe_chat_id(chat_id))
+                for entry in reversed(record["ui_messages"]):
+                    review = entry.get("change_review") or {}
+                    if review.get("id") != request.session_id:
+                        continue
+                    for item in review.get("files", []):
+                        if item.get("path") == file.get("path"):
+                            item.update(file)
+                    _save_chat_state(chat_id, ui_messages=record["ui_messages"])
+                    with active_stream_lock:
+                        phone_chat_updates[chat_id] = uuid.uuid4().hex
+                    break
+        return {"ok": True, "file": file, "message": message}
+    chat_id = _safe_chat_id(args.get("chat"))
+    if operation == "rename":
+        result = api_rename_chat(chat_id, RenameChatRequest(title=args["title"]))
+    elif operation == "delete":
+        result = api_delete_chat(chat_id)
+    elif operation == "edit":
+        result = api_edit_message(chat_id, EditMessageRequest.model_validate(args))
+    elif operation == "summarize":
+        result = api_summarize_chat(chat_id, SummarizeChatRequest.model_validate(args))
+    else:
+        raise HTTPException(404, "Действие недоступно с телефона.")
+    with active_stream_lock:
+        phone_chat_updates[chat_id] = uuid.uuid4().hex
+    return result
+
+
+@app.get("/api/settings/phone-relay/events")
+def api_phone_stream_events(request: Request, run: str, cursor: int = 0):
+    _require_local_phone_settings(request)
+    return _phone_stream_page(run, max(0, cursor))
+
+
+phone_relay = PhoneRelay(
+    lambda: desktop_app.agent, chat_lock, _phone_desktop_snapshot, _phone_agent_run, _phone_agent_action,
+    ui_action=_phone_ui_action,
+)
+
+
+@app.get("/api/settings/phone-relay/updates")
+def api_phone_chat_updates(request: Request, chat_id: Optional[str] = None, revision: str = ""):
+    _require_local_phone_settings(request)
+    with active_stream_lock:
+        bridge = active_stream_bridge
+        stamp = phone_chat_updates.get(chat_id)
+        working_chat = bridge.chat_id if bridge and bridge.phone_owner else None
+        updates = dict(phone_chat_updates)
+    result = {"working_chat": working_chat, "updates": updates,
+              "run": bridge.phone_run_id if working_chat == chat_id and working_chat else None}
+    if stamp and stamp != revision:
+        try:
+            record = _load_chat_record(chat_id)
+        except HTTPException as error:
+            result["deleted"] = error.status_code == 404
+            return result
+        except (OSError, ValueError):
+            return result
+        result["chat"] = {**_chat_summary(record), "ui_messages": record["ui_messages"], "revision": stamp}
+    return result
+
+
+def _require_local_phone_settings(request: Request) -> None:
+    loopback = {"127.0.0.1", "::1", "localhost"}
+    if not request.client or request.client.host not in loopback or request.url.hostname not in loopback:
+        raise HTTPException(status_code=403, detail="Настройте доступ с телефона в окне Jarvis на Mac.")
+
+
+@app.get("/api/settings/phone-relay")
+def api_phone_relay_status(request: Request):
+    _require_local_phone_settings(request)
+    return phone_relay.status()
+
+
+@app.post("/api/settings/phone-relay")
+def api_phone_relay_save(settings: PhoneRelayRequest, request: Request):
+    _require_local_phone_settings(request)
+    try:
+        phone_relay.configure(settings.url, settings.key, settings.enabled, settings.share_chats, settings.agent_enabled)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(status_code=500, detail="Не удалось сохранить настройки доступа с телефона.") from error
+    return phone_relay.status()
+
+
+@app.post("/api/settings/phone-relay/{action}")
+def api_phone_relay_action(action: Literal["invite", "revoke"], request: Request):
+    _require_local_phone_settings(request)
+    try:
+        if action == "invite":
+            return phone_relay.invite()
+        phone_relay.revoke()
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return {"ok": True}
 
 
 @app.get("/api/settings/web-search")
@@ -4013,16 +4779,10 @@ def api_get_web_search_settings():
 
 @app.post("/api/settings/web-search")
 def api_set_web_search_settings(request: WebSearchSettingsRequest):
-    from jarvis_tools.web_search_settings import set_google_api_key
+    from jarvis_tools.web_search_settings import set_brave_search_settings
 
     try:
-        if request.clear or (request.api_key is not None and not str(request.api_key).strip()):
-            set_google_api_key("")  # Удаляет файл секрета.
-        elif request.api_key is not None:
-            key = str(request.api_key).strip()
-            if len(key) < 10:
-                raise ValueError("Слишком короткий ключ — скопируйте его целиком из AI Studio.")
-            set_google_api_key(key)
+        set_brave_search_settings(enabled=request.enabled, api_key=request.api_key, clear=request.clear)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error))
 
@@ -4266,7 +5026,7 @@ def api_remote_tools_execute(request: RemoteToolExecuteRequest, http_request: Re
             finally:
                 change_result = finish_change_session(change_session)
         if not isinstance(result, ToolResult):
-            result = ToolResult(False, None, "Инструмент вернул неподдерживаемый результат.")
+                    result = ToolResult(False, None, "The tool returned an unsupported result.")
         result_data = result.data
         if request.name == "take_screenshot" and result.success and isinstance(result_data, dict):
             result_data = dict(result_data)
@@ -4713,8 +5473,12 @@ def api_chat(request: ChatRequest):
 
 @app.post("/api/chat/stream")
 def api_chat_stream(request: ChatRequest, http_request: Request):
-    target_chat_id = request.chat_id or active_chat_id
-    remote_peer_id = getattr(http_request.state, "remote_peer_id", None)
+    return _chat_stream(request, http_request)
+
+
+def _chat_stream(request: ChatRequest, http_request: Optional[Request] = None, *, phone_owner=None, run_id=None):
+    target_chat_id = request.chat_id if phone_owner else (request.chat_id or active_chat_id)
+    remote_peer_id = getattr(http_request.state, "remote_peer_id", None) if http_request else None
     if remote_peer_id:
         client_chat_id = str(request.chat_id or "default")[:64]
         remote_key = (remote_peer_id, client_chat_id)
@@ -4723,9 +5487,6 @@ def api_chat_stream(request: ChatRequest, http_request: Request):
             record = _create_chat_record(f"Удалённая сессия · {remote_peer_tokens.get(http_request.headers.get('X-API-Token', ''), {}).get('name', 'Jarvis')}")
             target_chat_id = record["id"]
             remote_chat_ids[remote_key] = target_chat_id
-    if target_chat_id:
-        _activate_chat(target_chat_id)
-
     message = request.message.strip()
     images = [item for item in request.images if isinstance(item, str) and item.startswith("data:image/")]
     if not message and not images:
@@ -4781,12 +5542,22 @@ def api_chat_stream(request: ChatRequest, http_request: Request):
         raise HTTPException(status_code=400, detail="Неизвестное место выполнения инструментов.")
 
     remote_change_files: List[Dict[str, Any]] = []
-    bridge = WebStreamBridge()
+    bridge = WebStreamBridge(target_chat_id, message, phone_owner)
+    if run_id:
+        bridge.phone_run_id = run_id
 
     def event_generator():
         def worker():
             global active_stream_bridge
+            nonlocal target_chat_id
             with active_stream_lock:
+                phone_streams[bridge.phone_run_id] = bridge
+                while len(phone_streams) > 4:
+                    phone_streams.pop(next(iter(phone_streams)))
+                if active_stream_bridge is not None:
+                    bridge.push("error", message="Jarvis уже выполняет задачу.")
+                    bridge.push("done")
+                    return
                 active_stream_bridge = bridge
 
             def image_progress_handler(tool_call_id, percent):
@@ -4797,6 +5568,30 @@ def api_chat_stream(request: ChatRequest, http_request: Request):
             change_session = None
             change_result = None
             with chat_lock:
+                try:
+                    if phone_owner and not target_chat_id:
+                        target_chat_id = _create_chat_record()["id"]
+                    elif target_chat_id:
+                        _activate_chat(target_chat_id)
+                    if phone_owner:
+                        bridge.chat_id = target_chat_id
+                        record = _load_chat_record(target_chat_id)
+                        messages = record["ui_messages"]
+                        last = messages[-1] if messages else {}
+                        if not (request.edited and last.get("role") == "user" and last.get("body") == message):
+                            _save_chat_state(target_chat_id, ui_messages=[
+                                *messages, {"role": "user", "body": message, "images": images},
+                            ])
+                        with active_stream_lock:
+                            phone_chat_updates[target_chat_id] = uuid.uuid4().hex
+                        bridge.push("phone_started", chat_id=target_chat_id)
+                except (HTTPException, OSError, ValueError):
+                    with active_stream_lock:
+                        active_stream_bridge = None
+                    state.image_progress_handler = None
+                    bridge.push("error", message="Не удалось открыть или сохранить чат.")
+                    bridge.push("done")
+                    return
                 change_session = begin_change_session(remote_peer_id)
 
                 def finish_current_change_review():
@@ -4812,12 +5607,14 @@ def api_chat_stream(request: ChatRequest, http_request: Request):
                         desktop_app.agent, "context_compaction_handler", None
                     )
                     compaction_attempts = 0
+                    last_compaction_context = None
 
                     def compact_context_if_needed(force: bool = False) -> bool:
-                        nonlocal compaction_attempts
+                        nonlocal compaction_attempts, last_compaction_context
                         if not target_chat_id:
                             return False
 
+                        exact_usage = None
                         try:
                             exact_usage = desktop_app.agent.get_exact_context_usage()
                             used = max(0, int(exact_usage.get("used"))) if isinstance(exact_usage, dict) else None
@@ -4825,54 +5622,55 @@ def api_chat_stream(request: ChatRequest, http_request: Request):
                             used = None
                         capacity = max(0, int(_extract_context_capacity() or 0))
                         if used is None:
-                            if force:
-                                bridge.push(
-                                    "context_compaction_error",
-                                    message="Модель сообщила о переполнении контекста, но точный подсчёт сейчас недоступен.",
-                                )
-                            return False
+                            used = desktop_app.agent._estimate_prompt_tokens()
                         threshold = _auto_compaction_threshold(
                             capacity,
                             getattr(desktop_app.agent, "max_tokens", 8192),
                         )
-                        if not force and used < threshold:
+                        if desktop_app.agent.stop_requested() or (not force and (not threshold or used < threshold)):
                             return False
 
-                        if compaction_attempts >= AUTO_COMPACTION_MAX_ATTEMPTS_PER_TURN:
-                            bridge.push(
-                                "context_compaction_error",
-                                message="Достигнут предел автоматических попыток сжатия в этой задаче.",
-                            )
+                        # The proactive limit and fingerprint must not block
+                        # recovery from an actual overflow reported by the server.
+                        if not force and compaction_attempts >= AUTO_COMPACTION_MAX_ATTEMPTS_PER_TURN:
                             return False
-                        compaction_attempts += 1
+                        fingerprint = desktop_app.agent._context_history_fingerprint()
+                        if not force and fingerprint == last_compaction_context:
+                            return False
+                        if not force:
+                            compaction_attempts += 1
+                        target_tokens = max(1, min(threshold, int(capacity * 0.70), int(used * 0.75))) if force else threshold
                         bridge.push(
                             "context_compaction_start",
                             used=used,
                             capacity=capacity,
+                            exact=isinstance(exact_usage, dict),
                             phase="algorithm",
                             mode="cascade",
                         )
-                        result = _cascade_compact_active_context(
-                            target_chat_id,
-                            used,
-                            phase_callback=lambda phase, details: bridge.push(
-                                "context_compaction_phase",
-                                phase=phase,
-                                **details,
-                            ),
-                        )
+                        try:
+                            result = _cascade_compact_active_context(
+                                target_chat_id,
+                                used,
+                                target_tokens,
+                                phase_callback=lambda phase, details: bridge.push(
+                                    "context_compaction_phase", phase=phase, **details,
+                                ),
+                                algorithm_only=force,
+                            )
+                        except Exception as exc:
+                            desktop_app.agent._perf_log("context_compaction_failed", {"error": str(exc)})
+                            result = {"ok": False, "reason": "Не удалось подготовить сокращённый контекст."}
                         if not result.get("ok"):
+                            last_compaction_context = fingerprint
                             reason = str(result.get("reason") or "Не удалось создать краткое резюме")
                             bridge.push("context_compaction_error", message=reason)
                             return False
 
+                        last_compaction_context = desktop_app.agent._context_history_fingerprint()
                         compacted_usage = _build_context_payload()
                         compacted_used = max(0, int(compacted_usage.get("used") or 0))
                         compacted_capacity = max(0, int(compacted_usage.get("capacity") or capacity))
-                        compacted_threshold = _auto_compaction_threshold(
-                            compacted_capacity,
-                            getattr(desktop_app.agent, "max_tokens", 8192),
-                        )
                         bridge.push(
                             "context_compaction_done",
                             used=compacted_used,
@@ -4881,22 +5679,13 @@ def api_chat_stream(request: ChatRequest, http_request: Request):
                             usage_ratio=(compacted_used / compacted_capacity) if compacted_capacity else 0.0,
                             exact=bool(compacted_usage.get("exact")),
                             source=compacted_usage.get("source", "local_estimate"),
-                            previous_used=used,
+                            previous_used=used if isinstance(exact_usage, dict) else None,
                             compaction_ratio=result.get("compaction_ratio"),
                             kept_messages=result.get("kept_messages", 0),
                             mode="cascade",
                             briefed=bool(result.get("briefed")),
                             brief_warning=result.get("brief_warning"),
                         )
-                        if compacted_threshold and compacted_used >= compacted_threshold:
-                            bridge.push(
-                                "context_compaction_error",
-                                message=(
-                                    "История сжата, но текущий запрос всё ещё не помещается в контекст "
-                                    f"({compacted_used:,} из {compacted_capacity:,} токенов)."
-                                ),
-                            )
-                            return False
                         return True
 
                     desktop_app.agent.context_compaction_handler = compact_context_if_needed
@@ -4913,9 +5702,9 @@ def api_chat_stream(request: ChatRequest, http_request: Request):
                                 )
                                 tool_payload = tool_response.json()
                             except Exception as exc:
-                                return ToolResult(False, None, f"Не удалось выполнить действие на удалённом устройстве: {exc}")
+                                return ToolResult(False, None, f"Could not execute the tool on the remote device: {exc}")
                             if not tool_response.ok or not tool_payload.get("ok"):
-                                return ToolResult(False, None, tool_payload.get("detail", "Удалённое устройство отклонило действие"))
+                                return ToolResult(False, None, tool_payload.get("detail", "The remote device rejected the tool call"))
                             result_payload = tool_payload.get("result", {})
                             changes_payload = tool_payload.get("changes", {})
                             remote_session_id = changes_payload.get("id")
@@ -4961,12 +5750,11 @@ def api_chat_stream(request: ChatRequest, http_request: Request):
                         )
                         if "Assistant response prefill is incompatible with enable_thinking" in error_message:
                             fallback_content = (bridge.last_content or "").strip()
-                            if not fallback_content:
-                                fallback_content = (bridge.last_thinking or "").strip()
                             if fallback_content:
                                 change_result = finish_current_change_review()
                                 bridge.push("final", content=fallback_content, content_clean=fallback_content, iterations=0, changes=change_result)
-                            # Harmless llama.cpp fallback after tool use: do not surface as a user-facing error.
+                            else:
+                                bridge.push("error", message="Модель прервала ход до ответа. Состояние задачи сохранено.")
                         else:
                             bridge.push("error", message=error_message)
                     finally:
@@ -4974,15 +5762,21 @@ def api_chat_stream(request: ChatRequest, http_request: Request):
                         if change_session is not None and change_result is None:
                             change_result = finish_current_change_review()
                             unfinished_review = change_result
-                        with active_stream_lock:
-                            if active_stream_bridge is bridge:
-                                active_stream_bridge = None
                         # Cancel any ask_user prompt left hanging when the stream ends.
                         cancel_all_user_prompts()
                         state.image_progress_handler = None
                         state.current_tool_call_id = None
-                        if target_chat_id:
-                            _save_chat_state(target_chat_id)
+                        try:
+                            if target_chat_id and phone_owner:
+                                record = _load_chat_record(target_chat_id)
+                                messages = [*record["ui_messages"], *_phone_turn_history(bridge, change_result)]
+                                _save_chat_state(target_chat_id, ui_messages=messages)
+                                with active_stream_lock:
+                                    phone_chat_updates[target_chat_id] = uuid.uuid4().hex
+                            elif target_chat_id:
+                                _save_chat_state(target_chat_id)
+                        except (HTTPException, OSError, ValueError):
+                            bridge.push("error", message="Не удалось сохранить историю чата.")
                         final_content_for_tts = (bridge.last_content_clean or "").strip()
                         if final_content_for_tts:
                             _speak_assistant_response_async(final_content_for_tts)
@@ -4994,6 +5788,9 @@ def api_chat_stream(request: ChatRequest, http_request: Request):
                         # Очищаем оставшиеся события инструментов при завершении сессии
                         bridge.tool_events.clear()
                         bridge._tool_call_ids.clear()
+                        with active_stream_lock:
+                            if active_stream_bridge is bridge:
+                                active_stream_bridge = None
                         bridge.push("done", changes=unfinished_review)
 
         thread = threading.Thread(target=worker, daemon=True)
@@ -5056,8 +5853,6 @@ def api_chat_stop():
     cancel_all_user_prompts()
     with active_stream_lock:
         is_active = active_stream_bridge is not None
-        if active_stream_bridge is not None:
-            active_stream_bridge = None
     return {"ok": True, "stopping": is_active}
 
 
@@ -5151,7 +5946,7 @@ def _disconnect_telegram_account() -> None:
 
 
 def shutdown_resources() -> None:
-    """Gracefully release resources and revoke any outbound Jarvis pairing."""
+    """Release runtime resources while keeping the phone paired to its Worker."""
     global _shutdown_started
     started_here = False
     with _shutdown_lock:
@@ -5167,6 +5962,7 @@ def shutdown_resources() -> None:
         return
 
     try:
+        phone_relay.stop()
         _stop_remote_discovery()
         try:
             api_remote_pair_disconnect()
@@ -5356,6 +6152,7 @@ def main():
         )
     print(f"[Startup] Сервер готов, открываю интерфейс: {url}")
     _start_remote_discovery()
+    phone_relay.start()
 
     if webview is not None:
         window_icon = _ensure_window_icon()

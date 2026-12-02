@@ -110,7 +110,7 @@ def search_with_user_chrome(query: str, timeout_ms: int = 15_000) -> ToolResult:
     try:
         from playwright.sync_api import sync_playwright  # ленивый импорт как в остальном коде проекта.
     except ImportError as exc:
-        return ToolResult(False, None, f"Playwright не установлен в интерпретаторе приложения ({exc}).")
+        return ToolResult(False, None, f"Playwright is missing from the application’s Python environment ({exc}).")
 
 
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
@@ -169,26 +169,26 @@ def search_with_user_chrome(query: str, timeout_ms: int = 15_000) -> ToolResult:
                 _last_challenge_ts = time.time()
                 return ToolResult(
                     False, None,
-                    "Google anti-bot challenge (unusual traffic / капча). Блокировка зависит от исходящего IP, а не от браузера: "
-                    f"прогрейте профиль через google_browser.interactive_login() или задайте JARVIS_CHROME_PROXY с домашним/residential выходом. Профиль: {PROFILE_DIR}",
+                    "Google requested verification because of unusual traffic. "
+                    f"Open the browser and complete the challenge manually. Profile: {PROFILE_DIR}",
                 )
 
             if not results_ready:  # ни результатов, ни явной капчи — ждём ещё немного или сдаёмся в пользу резервов.
                 time.sleep(1)
                 if not (page.query_selector("div[role='main'] div.g") or page.query_selector_all("#search .g")):
-                    return ToolResult(False, None, "Google-выдача не отрисовалась (медленная сеть или изменённая разметка).")
+                    return ToolResult(False, None, "Google results did not render (slow network or changed markup).")
 
             search_results = _parse_google_results(page)
             if not search_results:
                 combined = body_text_lower + current_url
                 if any(marker in combined for marker in ("did not match any documents", "ничего не найдено")):
                     return ToolResult(False, None, f"No search results found for query: {query[:200]}")
-                return ToolResult(False, None, "Результаты загрузились, но разметка не распарсилась (Google поменял вёрстку?).")
+                return ToolResult(False, None, "Google results loaded, but the markup could not be parsed.")
 
             from .utils import _format_search_results  # единый формат для всех провайдеров.
             return _format_search_results(search_results, provider_label)
         except Exception as exc:
-            return ToolResult(False, None, f"Поиск через Google Chrome недоступен ({str(exc)[:250]})")
+            return ToolResult(False, None, f"Search through Google Chrome is unavailable ({str(exc)[:250]})")
         finally:
             try:  # в CDP-режиме закрываем только свою вкладку — чужой браузер пользователя не трогаем.
                 if close_scope == "page" and page is not None:
@@ -263,14 +263,14 @@ def interactive_login() -> ToolResult:
     try:
         from playwright.sync_api import sync_playwright  # noqa: WPS433
     except ImportError as exc:
-        return ToolResult(False, None, f"Playwright не установлен ({exc}).")
+        return ToolResult(False, None, f"Playwright is not installed ({exc}).")
 
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as p:
         try:
             context = p.chromium.launch_persistent_context(str(PROFILE_DIR), channel="chrome", headless=False)
         except Exception as exc:
-            return ToolResult(False, None, f"Не удалось запустить Chrome для входа ({str(exc)[:250]})")
+            return ToolResult(False, None, f"Failed to launch Chrome for sign-in ({str(exc)[:250]})")
 
         page = context.pages[0] if context.pages else context.new_page()
         try:
@@ -285,7 +285,7 @@ def interactive_login() -> ToolResult:
             except Exception:
                 pass
 
-    return ToolResult(True, {"profile_dir": str(PROFILE_DIR)}, "Профиль прогрет — повторите поиск.")
+    return ToolResult(True, {"profile_dir": str(PROFILE_DIR)}, "The profile is ready. Try the search again.")
 
 
 def open_user_chrome_with_debugging(port: int = 9223) -> ToolResult:
@@ -297,17 +297,17 @@ def open_user_chrome_with_debugging(port: int = 9223) -> ToolResult:
     """
     chrome_bin = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
     if not chrome_bin.exists():  # pragma: no cover — зависит от установки пользователя.
-        return ToolResult(False, None, "Google Chrome не найден по стандартному пути /Applications.")
+        return ToolResult(False, None, "Google Chrome was not found in /Applications.")
 
     running_chrome = subprocess.run(  # другой процесс Chrome помешает: профиль блокируется, флаг игнорируется.
         ["pgrep", "-f", f"{chrome_bin.parent}/Google Chrome"], capture_output=True)
 
     if _cdp_available():  # pragma: no cover — зависит от внешних процессов.
-        return ToolResult(True, {"cdp_url": _CDP_URL}, "Chrome со debug-портом уже запущен — Jarvis подключится сам.")
+        return ToolResult(True, {"cdp_url": _CDP_URL}, "Chrome is already running with a debugging port. Jarvis will connect to it.")
     if running_chrome.returncode == 0:
         return ToolResult(
             False, None,
-            f"Chrome открыт без debug-порта ({port}). Закройте все его окна и повторите команду "
+            f"Chrome is running without a debugging port ({port}). Close all Chrome windows and rerun "
             "`venv/bin/python -m jarvis_tools.google_browser --debug-chrome`.",
         )
 
@@ -317,10 +317,10 @@ def open_user_chrome_with_debugging(port: int = 9223) -> ToolResult:
 
     for _ in range(20):  # ждём появления debug-эндпоинта максимум ~4 секунды.
         if _cdp_available():
-            return ToolResult(True, {"cdp_url": _CDP_URL}, f"Chrome с профилем пользователя слушает {port} — поиск пойдёт через него.")
+            return ToolResult(True, {"cdp_url": _CDP_URL}, f"Chrome is listening on port {port} with the user profile. Searches will use that instance.")
         time.sleep(0.2)
 
-    return ToolResult(False, None, f"Debug-порт {port} не появился: проверьте, что Chrome запущен без других окон.")
+    return ToolResult(False, None, f"Debugging port {port} did not open. Check whether another Chrome window is already running.")
 
 
 

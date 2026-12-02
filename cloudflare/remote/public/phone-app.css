@@ -1,0 +1,66 @@
+.phone-relay-ui .native-titlebar,
+.phone-relay-ui #preset-setup-panel,
+.phone-relay-ui #preset-launch-panel,
+.phone-relay-ui #startup-subtitle,
+.phone-relay-ui .loading-footer,
+.phone-relay-ui #execution-target-select,
+.phone-relay-ui #voice-message-btn,
+.phone-relay-ui #settings-tab-voice,
+.phone-relay-ui #settings-tab-devices,
+.phone-relay-ui #settings-tab-integrations,
+.phone-relay-ui #settings-tab-updates,
+.phone-relay-ui #settings-model > :not(#phone-model-panel) {
+  display: none;
+}
+
+.phone-relay-page {
+  --phone-height: 100vh;
+  --phone-top: 0px;
+  overflow: hidden;
+  overscroll-behavior: none;
+  background: var(--bg);
+}
+
+@supports (height: 100dvh) {
+  .phone-relay-page { --phone-height: 100dvh; }
+}
+
+body.phone-relay-ui {
+  position: fixed;
+  inset: var(--phone-top) 0 auto;
+  height: var(--phone-height);
+  min-height: 0;
+  overflow: hidden;
+}
+
+.phone-relay-ui .shell {
+  position: relative;
+  height: 100%;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+
+.phone-relay-ui .workspace { min-height: 0; }
+
+.phone-relay-ui .chat-log { overscroll-behavior-y: contain; }
+
+.phone-relay-ui .loading-screen { position: absolute; }
+
+.phone-relay-ui #phone-retry { margin-top: 14px; }
+
+@media (max-width: 900px) {
+  .phone-relay-ui .shell { grid-template-rows: minmax(0, 1fr); }
+
+  .phone-relay-ui .sidebar,
+  .phone-relay-ui .sidebar-overlay {
+    position: absolute;
+  }
+
+  .phone-relay-ui .sidebar {
+    padding-top: max(16px, env(safe-area-inset-top));
+    padding-bottom: max(16px, env(safe-area-inset-bottom));
+    padding-left: max(16px, env(safe-area-inset-left));
+    overscroll-behavior-y: contain;
+  }
+
+  .phone-relay-ui #message-input { font-size: 16px; }
+}

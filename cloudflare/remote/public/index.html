@@ -1,20 +1,837 @@
-<!doctype html>
-<html lang="ru">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Jarvis</title>
-<link rel="stylesheet" href="/phone.css">
-<main>
-  <header><h1>Jarvis</h1><p id="status" role="status">Проверяю подключение…</p></header>
-  <section id="conversation" aria-label="Переписка"></section>
-  <form id="composer" hidden>
-    <label for="message">Сообщение</label>
-    <textarea id="message" rows="2" maxlength="3000" required placeholder="Напишите Jarvis…"></textarea>
-    <div class="actions">
-      <button type="submit" id="send" disabled>Отправить</button>
-      <button type="button" id="stop" hidden>Остановить</button>
+<!DOCTYPE html>
+<html lang="ru" class="phone-relay-page">
+<head>
+  <link rel="stylesheet" href="/phone-app.css?v=1ea5de13e91d5e43">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#060607">
+  <title>Jarvis CLI</title>
+  <link rel="stylesheet" href="/static/app.css?v=1ea5de13e91d5e43">
+  <link rel="stylesheet" href="/static/vendor/atom-one-dark.min.css"> <!-- локально: работает офлайн -->
+</head>
+<body class="phone-relay-ui">
+  <div id="native-titlebar" class="native-titlebar" aria-label="Управление окном">
+    <div class="native-window-controls">
+      <button class="native-window-control close" type="button" aria-label="Закрыть окно" title="Закрыть">×</button>
+      <button class="native-window-control minimize" type="button" aria-label="Свернуть окно" title="Свернуть">−</button>
+      <button class="native-window-control fullscreen" type="button" aria-label="На весь экран" title="На весь экран"><span></span></button>
     </div>
-  </form>
-</main>
-<script type="module" src="/phone.js"></script>
+    <div class="native-titlebar-drag" aria-hidden="true"></div>
+  </div>
+  <!-- Загрузочный экран -->
+  <div id="loading-screen" class="loading-screen">
+    <div class="loading-content">
+      <div class="loading-brand">
+        <div class="loading-brand-mark jarvis-mark" aria-hidden="true"></div>
+        <h1>Jarvis</h1>
+        <a id="phone-legacy-link" class="hint hidden" href="/legacy.html">Открыть прежний интерфейс</a>
+      </div>
+      <p class="loading-subtitle" id="startup-subtitle">Подготавливаю рабочее пространство…</p>
+
+      <section id="preset-setup-panel" class="loading-panel glow hidden">
+        <div class="panel-title-row">
+          <div class="panel-title">Первая настройка</div>
+          <button id="preset-setup-back-btn" type="button" class="text-action hidden">← Назад</button>
+        </div>
+        <p class="hint setup-lead" id="preset-setup-lead">
+          Укажите параметры пресета. Пресет сохранится в
+          <code>jarvis_config.json</code> на этом компьютере.
+        </p>
+        <div class="loading-actions client-mode-actions">
+          <button id="continue-without-model-setup-btn" type="button" class="ghost">Продолжить без модели</button>
+          <p class="hint">Для клиентского компьютера: подключитесь к Jarvis на компьютере-хозяине, модель здесь не нужна.</p>
+        </div>
+        <form id="preset-setup-form" class="preset-form">
+          <label class="label" for="preset-name-input">Название пресета</label>
+          <input id="preset-name-input" class="text-input" type="text" placeholder="Например, Qwen 3.5 9B">
+
+          <div id="preset-backend-wrap" class="hidden">
+            <label class="label" for="preset-backend-select">Бэкенд сервера</label>
+            <select id="preset-backend-select" class="text-input">
+              <option value="llama-server">llama-server (gguf)</option>
+              <option value="mlx-vlm">MLX (Apple Silicon, mlx-vlm)</option>
+              <option value="mtplx">MTPLX (Apple Silicon, native MTP)</option>
+            </select>
+          </div>
+
+          <div id="preset-llama-fields">
+            <label class="label" for="preset-llama-input">llama-server</label>
+            <select id="preset-llama-select" class="text-input hidden">
+              <option value="">— сервер не найден автоматически —</option>
+            </select>
+            <input id="preset-llama-input" class="text-input" type="text" placeholder="Будет найден автоматически" required>
+            <p class="hint" id="preset-llama-hint">Jarvis сам ищет llama-server. Если он не найден, укажите путь вручную.</p>
+          </div>
+
+          <label class="label" for="preset-model-input">Путь к модели</label>
+          <div class="model-path-row">
+            <input id="preset-model-input" class="text-input" type="text" placeholder="C:\models\qwen.gguf" required>
+            <button id="preset-scan-models-btn" type="button" class="ghost">Найти локально</button>
+          </div>
+          <select id="preset-local-models-select" class="text-input hidden" size="1">
+            <option value="">— выберите найденную модель —</option>
+          </select>
+
+          <div id="preset-download-section" class="download-section">
+            <label class="label" for="preset-hf-repo-input">Или скачать с HuggingFace</label>
+            <div class="download-row">
+              <input id="preset-hf-repo-input" class="text-input" type="text" placeholder="mlx-community/Qwen2.5-0.5B-Instruct-MLX-8bit">
+              <button id="preset-download-btn" type="button" class="ghost">Скачать</button>
+            </div>
+            <label class="label" for="preset-hf-token-input">HF Token (опционально, для скорости)</label>
+            <input id="preset-hf-token-input" class="text-input" type="password" placeholder="hf_..." autocomplete="off">
+            <p class="hint">Введите repo_id модели в формате <code>автор/название</code> и нажмите «Скачать». Поддерживаются MLX-модели. Токен убирает ограничения скорости HuggingFace.</p>
+            <div id="download-progress-wrap" class="download-progress-wrap hidden">
+              <div class="download-progress-info">
+                <span id="download-progress-text">0%</span>
+                <span id="download-progress-meta">—</span>
+              </div>
+              <div class="download-progress-track">
+                <div id="download-progress-bar" class="download-progress-bar" style="width: 0%"></div>
+              </div>
+              <p class="hint" id="download-progress-hint">Подготовка...</p>
+            </div>
+          </div>
+
+          <div id="preset-mlx-fields" class="hidden">
+            <div class="preset-form-grid">
+              <div>
+                <label class="label" for="preset-temperature-input">Temperature</label>
+                <input id="preset-temperature-input" class="text-input" type="number" min="0" max="2" step="0.1" value="0.7">
+              </div>
+              <div>
+                <label class="label" for="preset-max-tokens-input">Max tokens</label>
+                <input id="preset-max-tokens-input" class="text-input" type="number" min="1" step="1" value="512">
+              </div>
+              <div>
+                <label class="label" for="preset-port-input">Порт</label>
+                <input id="preset-port-input" class="text-input" type="number" min="1" step="1" value="8080">
+              </div>
+            </div>
+          </div>
+
+          <div id="preset-mtplx-fields" class="hidden">
+            <div class="preset-form-grid">
+              <div>
+                <label class="label" for="preset-mtplx-temperature-input">Temperature</label>
+                <input id="preset-mtplx-temperature-input" class="text-input" type="number" min="0" max="2" step="0.1" value="0.6">
+              </div>
+              <div>
+                <label class="label" for="preset-mtplx-max-tokens-input">Max tokens</label>
+                <input id="preset-mtplx-max-tokens-input" class="text-input" type="number" min="1" step="1" value="12288">
+              </div>
+              <div>
+                <label class="label" for="preset-mtplx-port-input">Порт</label>
+                <input id="preset-mtplx-port-input" class="text-input" type="number" min="1" step="1" value="8080">
+              </div>
+            </div>
+            <div class="preset-form-grid">
+              <div>
+                <label class="label" for="preset-mtplx-context-input">Контекст</label>
+                <input id="preset-mtplx-context-input" class="text-input" type="number" min="1024" step="1024" value="65536">
+              </div>
+              <div>
+                <label class="label" for="preset-mtplx-depth-input">MTP depth</label>
+                <input id="preset-mtplx-depth-input" class="text-input" type="number" min="0" max="8" step="1" value="3">
+              </div>
+            </div>
+            <label class="checkbox-label" style="margin-top: 0.5rem; display: flex; align-items: center; gap: 0.5rem;">
+              <input id="preset-mtplx-mtp-enabled-input" type="checkbox" checked>
+              <span>Активировать native MTP</span>
+            </label>
+          </div>
+
+          <div id="preset-llama-extra-fields">
+            <label class="label" for="preset-mmproj-input">Путь к mmproj (.gguf), опционально</label>
+            <input id="preset-mmproj-input" class="text-input" type="text" placeholder="Оставьте пустым для текстовой модели">
+
+            <label class="label" for="preset-mtp-input">Путь к MTP (.gguf), опционально</label>
+            <input id="preset-mtp-input" class="text-input" type="text" placeholder="Оставьте пустым, если не используется">
+
+            <label class="checkbox-label" style="margin-top: 0.5rem; display: flex; align-items: center; gap: 0.5rem;">
+              <input id="preset-mtp-enabled-input" type="checkbox">
+              <span>Активировать встроенный MTP (Qwen3.6 и др.)</span>
+            </label>
+
+            <div class="preset-form-grid">
+              <div>
+                <label class="label" for="preset-context-input">Контекст</label>
+                <input id="preset-context-input" class="text-input" type="number" min="1024" step="1024" value="18432">
+              </div>
+              <div>
+                <label class="label" for="preset-ngl-input">GPU слои (-ngl)</label>
+                <input id="preset-ngl-input" class="text-input" type="number" min="0" step="1" value="99">
+              </div>
+              <div>
+                <label class="label" for="preset-port-input-llama">Порт</label>
+                <input id="preset-port-input-llama" class="text-input" type="number" min="1" step="1" value="8080">
+              </div>
+            </div>
+          </div>
+
+          <p class="hint" id="preset-setup-hint">
+            Скачать llama-server: github.com/ggerganov/llama.cpp/releases
+          </p>
+          <p class="form-error hidden" id="preset-setup-error"></p>
+          <button id="preset-save-btn" type="submit" class="primary">Сохранить пресет</button>
+        </form>
+      </section>
+
+      <section id="preset-launch-panel" class="loading-panel glow hidden">
+        <div class="panel-title">Запуск модели</div>
+        <div id="preset-card-list" class="preset-card-list"></div>
+        <label class="label" for="loading-model-select">Или выберите из списка</label>
+        <select id="loading-model-select"></select>
+        <p class="hint" id="loading-model-description"></p>
+        <label class="label" for="loading-asr-select">Потоковая расшифровка</label>
+        <select id="loading-asr-select"></select>
+        <p class="hint" id="loading-asr-description"></p>
+        <div class="loading-actions">
+          <button id="loading-start-btn" class="primary">Запустить сервер модели</button>
+          <button id="preset-add-btn" type="button" class="ghost">+ Новый пресет</button>
+          <button id="continue-without-model-launch-btn" type="button" class="ghost">Продолжить без модели</button>
+        </div>
+      </section>
+
+      <div class="loading-status">
+        <span class="spinner" aria-hidden="true"></span>
+        <span id="loading-status-text" role="status">Подключаюсь к Jarvis на Mac…</span>
+      </div>
+      <button id="phone-retry" class="ghost hidden" type="button">Повторить подключение</button>
+    </div>
+
+    <section id="model-boot-screen" class="model-boot-screen hidden" aria-live="polite" aria-atomic="false">
+      <div class="model-boot-content">
+        <div class="model-boot-reactor" aria-hidden="true">
+          <div class="reactor-ring reactor-ring-outer"></div>
+          <div class="reactor-core jarvis-mark"></div>
+        </div>
+        <h2 id="model-boot-title">Запуск модели</h2>
+        <p id="model-boot-message" class="model-boot-message">Проверяю выбранный пресет…</p>
+        <ol id="model-boot-steps" class="model-boot-steps">
+          <li data-boot-step="0"><span class="boot-step-icon"></span><span>Проверка пресета</span></li>
+          <li data-boot-step="1"><span class="boot-step-icon"></span><span>Запуск серверного процесса</span></li>
+          <li data-boot-step="2"><span class="boot-step-icon"></span><span>Загрузка модели в память</span></li>
+          <li data-boot-step="3"><span class="boot-step-icon"></span><span>Проверка готовности</span></li>
+        </ol>
+        <div id="model-boot-error" class="model-boot-error hidden">
+          <p id="model-boot-error-message"></p>
+          <details id="model-boot-error-details" class="model-boot-error-details hidden">
+            <summary>Подробности ошибки</summary>
+            <pre id="model-boot-error-log"></pre>
+          </details>
+          <div class="model-boot-actions">
+            <button id="model-boot-retry" type="button" class="primary">Повторить запуск</button>
+            <button id="model-boot-back" type="button" class="ghost">К выбору пресета</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div class="shell hidden">
+    <aside id="chat-sidebar" class="sidebar">
+      <div class="brand">
+        <div class="brand-mark jarvis-mark" aria-hidden="true"></div>
+        <div class="brand-copy">
+          <h1>Jarvis</h1>
+        <a id="phone-legacy-link" class="hint hidden" href="/legacy.html">Открыть прежний интерфейс</a>
+          <div class="brand-kicker">Локальный агент</div>
+        </div>
+      </div>
+
+      <button id="new-chat-btn" class="sidebar-new-chat" type="button" aria-label="Новый чат">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <path d="M12 5v14M5 12h14"/>
+        </svg>
+        <span>Новый чат</span>
+      </button>
+
+      <section class="chats-panel">
+        <div class="panel-title-row">
+          <div class="panel-title">Недавние</div>
+        </div>
+        <div id="chat-list-empty" class="chats-empty hidden">Чатов пока нет</div>
+        <div id="chat-list" class="chat-list"></div>
+      </section>
+
+      <section class="panel background-tasks-panel" aria-label="Фоновые задачи">
+        <div class="panel-title-row">
+          <div class="panel-title">Фоновые задачи</div>
+          <span id="background-task-count" class="background-task-count">0</span>
+        </div>
+        <div id="background-task-list" class="background-task-list">
+          <div class="background-task-empty">Нет запущенных задач</div>
+        </div>
+      </section>
+
+      <button id="settings-toggle-btn" class="sidebar-settings-btn" type="button" aria-haspopup="dialog" aria-controls="settings-drawer">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M10 2h4l.5 3a7 7 0 0 1 1.6.9l2.8-1.1 2 3.4-2.4 1.9a7 7 0 0 1 0 1.8l2.4 1.9-2 3.4-2.8-1.1a7 7 0 0 1-1.6.9l-.5 3h-4l-.5-3a7 7 0 0 1-1.6-.9l-2.8 1.1-2-3.4 2.4-1.9a7 7 0 0 1 0-1.8L3.1 8.2l2-3.4 2.8 1.1A7 7 0 0 1 9.5 5Z" transform="translate(0 1)"/>
+          <circle cx="12" cy="12" r="3"/>
+        </svg>
+        <span>Настройки</span>
+      </button>
+    </aside>
+
+    <div id="chat-actions-menu" class="chat-menu jarvis-surface hidden" aria-label="Действия с чатом">
+      <button type="button" class="chat-menu-item surface-action" data-chat-action="summarize">Сжать контекст</button>
+      <button type="button" class="chat-menu-item surface-action" data-chat-action="rename">Переименовать</button>
+      <button type="button" class="chat-menu-item surface-action danger" data-chat-action="delete">Удалить</button>
+    </div>
+    <div id="sidebar-overlay" class="sidebar-overlay hidden" aria-hidden="true"></div>
+
+    <main class="workspace">
+      <div id="chat-work-light" class="chat-work-light" aria-hidden="true">
+        <span class="chat-work-light-wave"></span>
+        <span class="chat-work-light-wave is-success"></span>
+        <span class="chat-work-light-wave is-error"></span>
+      </div>
+
+      <div id="system-check-banner" class="system-check-banner hidden" aria-live="polite">
+        <div class="system-check-content">
+          <div class="system-check-header">
+            <div class="system-check-icon" id="system-check-icon">⚠️</div>
+            <div class="system-check-text">
+              <div class="system-check-title" id="system-check-title">Проверка системы</div>
+              <div class="system-check-message" id="system-check-message">Обнаружены проблемы, которые могут мешать работе Jarvis.</div>
+            </div>
+            <button id="system-check-close" class="system-check-close" type="button" aria-label="Закрыть">×</button>
+          </div>
+          <div id="system-check-list" class="system-check-list"></div>
+        </div>
+      </div>
+
+      <header class="hero">
+        <button id="sidebar-toggle-btn" class="sidebar-toggle hidden" type="button" aria-label="Список чатов" aria-controls="chat-sidebar">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <path d="M3 6h18"/><path d="M3 12h18"/><path d="M3 18h12"/>
+          </svg>
+        </button>
+        <div class="hero-copy">
+          <div id="hero-chat-title" class="hero-chat-title">Новый чат</div>
+        </div>
+        <div class="hero-actions">
+          <div class="hero-badge" id="hero-badge">Модель выключена</div>
+        </div>
+      </header>
+
+      <section class="chat-frame">
+        <div id="chat-log" class="chat-log"></div>
+        <form id="chat-form" class="composer">
+          <section id="active-plan-panel" class="active-plan-panel hidden is-collapsed" aria-label="Активный план">
+            <button id="active-plan-toggle" class="active-plan-toggle" type="button" aria-expanded="false" aria-controls="active-plan-list">
+              <span class="active-plan-toggle-copy">
+                <span class="active-plan-toggle-kicker">
+                  <svg class="active-plan-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 20h9"/>
+                    <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>
+                  </svg>
+                  План
+                </span>
+                <span id="active-plan-title" class="active-plan-title"></span>
+              </span>
+              <span class="active-plan-toggle-meta">
+                <span class="active-plan-progress-wrap">
+                  <span id="active-plan-step-count" class="active-plan-step-count">0</span>
+                  <span class="active-plan-progress-bar">
+                    <span id="active-plan-progress-fill" class="active-plan-progress-fill"></span>
+                  </span>
+                </span>
+                <span class="active-plan-toggle-chevron" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="m6 9 6 6 6-6"/>
+                  </svg>
+                </span>
+              </span>
+            </button>
+            <div id="active-plan-list" class="active-plan-list">
+              <div class="active-plan-empty">Нет активного плана</div>
+            </div>
+          </section>
+          <div class="composer-surface">
+          <textarea id="message-input" aria-label="Сообщение Jarvis" placeholder="Опишите задачу или задайте вопрос…" rows="2"></textarea>
+          <div id="paste-preview" class="paste-preview is-empty"></div>
+          <div class="composer-bar">
+            <div class="composer-left">
+              <div class="execution-target-row">
+                <select id="execution-target-select" aria-label="Устройство для выполнения запроса">
+                  <option value="local">Это устройство</option>
+                  <option value="add">＋ Подключить устройство…</option>
+                </select>
+                <span id="execution-target-status" aria-live="polite">Локальная модель</span>
+              </div>
+              <div id="live-status" class="live-status is-idle">
+                <span class="request-signal" aria-hidden="true"></span>
+                <span id="live-status-text">Готов к работе</span>
+                <span id="live-status-timer" class="live-status-timer hidden">0.0s</span>
+              </div>
+              <div id="live-status-progress" class="live-status-progress hidden">
+                <div class="live-status-progress-track">
+                  <div id="live-status-progress-bar" class="live-status-progress-bar" style="width: 0%"></div>
+                </div>
+                <span id="live-status-progress-text" class="live-status-progress-text">0%</span>
+              </div>
+              <div id="voice-recording-status" class="voice-recording-status hidden" aria-live="polite">
+                <span class="voice-recording-dot" aria-hidden="true"></span>
+                <div class="voice-recording-copy">
+                  <span id="voice-recording-label" class="voice-recording-label">Подключаю микрофон…</span>
+                  <span id="voice-recording-transcript" class="voice-recording-transcript"></span>
+                </div>
+                <div id="voice-recording-meter" class="voice-audio-meter" role="img" aria-label="Уровень звука"></div>
+                <span id="voice-recording-timer" class="voice-recording-timer"></span>
+              </div>
+            </div>
+            <div class="composer-actions">
+              <div
+                id="context-indicator"
+                class="context-indicator"
+                title="Контекст пока не рассчитан"
+                aria-label="Индикатор заполнения контекста"
+              >
+                <span id="context-indicator-text" class="context-indicator-text">ctx</span>
+              </div>
+
+              <input id="phone-attachment" type="file" accept="image/*" multiple hidden>
+              <button id="phone-attach-btn" class="icon-action hidden" type="button" aria-label="Прикрепить изображение">
+                <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                  <path d="M21 11.5l-8.7 8.7a5 5 0 0 1-7.1-7.1l9.4-9.4a3 3 0 0 1 4.2 4.2l-9.4 9.4a1 1 0 0 1-1.4-1.4l8.7-8.7"/>
+                </svg>
+              </button>
+              <button id="voice-message-btn" type="button" class="icon-action voice-message-btn" aria-label="Записать голосовое сообщение">
+                <svg class="mic-icon" viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="9" y="3" width="6" height="11" rx="3"/>
+                  <path d="M19 10v1a7 7 0 0 1-14 0v-1"/>
+                  <path d="M12 19v3"/>
+                  <path d="M8 22h8"/>
+                </svg>
+              </button>
+              <button id="send-btn" type="submit" class="primary send-btn-icon" aria-label="Отправить">
+                <svg class="send-btn-arrow" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg>
+              </button>
+            </div>
+          </div>
+          </div>
+        </form>
+      </section>
+    </main>
+  </div>
+
+  <div id="changes-backdrop" class="changes-backdrop"></div>
+  <aside id="changes-drawer" class="changes-drawer" role="dialog" aria-modal="true" aria-labelledby="changes-title" aria-hidden="true" inert>
+    <header class="changes-drawer-header">
+      <div>
+        <h2 id="changes-title">Изменения файлов</h2>
+        <p id="changes-summary"></p>
+      </div>
+      <button id="changes-close-btn" class="icon-action" type="button" aria-label="Закрыть изменения">×</button>
+    </header>
+    <div class="changes-body">
+      <nav id="changes-file-list" class="changes-file-list" aria-label="Изменённые файлы"></nav>
+      <section class="changes-preview" aria-labelledby="changes-path">
+        <div class="changes-preview-header">
+          <h3 id="changes-path"></h3>
+          <span id="changes-state" class="changes-state"></span>
+        </div>
+        <div id="changes-diff" class="changes-diff" tabindex="0" aria-label="Изменённые строки"></div>
+      </section>
+    </div>
+    <footer class="changes-drawer-footer">
+      <p id="changes-status" role="status"></p>
+      <button id="changes-rollback-btn" type="button">Откатить файл</button>
+    </footer>
+  </aside>
+
+  <div id="settings-backdrop" class="settings-backdrop hidden" aria-hidden="true"></div>
+  <aside id="settings-drawer" class="settings-drawer hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <header class="settings-header">
+      <h2 id="settings-title">Настройки</h2>
+      <button id="settings-close-btn" class="icon-action" type="button" aria-label="Закрыть настройки">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+      </button>
+    </header>
+
+    <div class="settings-layout">
+      <div id="settings-tabs" class="settings-tabs" role="tablist" aria-label="Разделы настроек">
+        <button class="settings-tab" id="settings-tab-model" type="button" role="tab" aria-controls="settings-model" aria-selected="true" tabindex="0">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="3"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/><rect x="9" y="9" width="6" height="6" rx="1"/></svg>
+          Модель
+        </button>
+        <button class="settings-tab" id="settings-tab-voice" type="button" role="tab" aria-controls="settings-voice" aria-selected="false" tabindex="-1">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1m-7 8v3m-3 0h6"/></svg>
+          Голос
+        </button>
+        <button class="settings-tab" id="settings-tab-devices" type="button" role="tab" aria-controls="settings-devices" aria-selected="false" tabindex="-1">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M12 16v4m-4 0h8"/></svg>
+          Устройства
+        </button>
+        <button class="settings-tab" id="settings-tab-integrations" type="button" role="tab" aria-controls="settings-integrations" aria-selected="false" tabindex="-1">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3v5m6-5v5m-9 0h12m-1 0v4a5 5 0 0 1-10 0V8m5 9v4"/></svg>
+          Интеграции
+        </button>
+        <button class="settings-tab" id="settings-tab-updates" type="button" role="tab" aria-controls="settings-updates" aria-selected="false" tabindex="-1">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 8a8 8 0 1 0 0 8m0-12v4h-4"/></svg>
+          Обновления
+        </button>
+      </div>
+      <div class="settings-content">
+        <div class="settings-tabpanel" id="settings-model" role="tabpanel" aria-labelledby="settings-tab-model" tabindex="0">
+          <section class="settings-panel" id="phone-model-panel">
+            <h3 id="phone-model-label">Модель на Mac</h3>
+            <p class="hint">Jarvis использует выбранную на Mac модель и её инструменты.</p>
+          </section>
+          <section class="settings-panel">
+            <h3>Сжатие контекста</h3>
+            <p class="hint">Когда контекст заполняется, Jarvis сокращает старые шаги, готовит краткую выжимку активной моделью и продолжает задачу. Переписка остаётся в чате.</p>
+            <p class="hint">Ручное сжатие доступно в меню чата и по сочетанию ⌘/Ctrl + Shift + K.</p>
+          </section>
+          <section class="settings-panel">
+            <h3>Системный промт</h3>
+            <p class="hint" id="system-prompt-hint">Выберите, какой системный промт использует Jarvis.</p>
+            <div id="system-prompt-list" class="system-prompt-list"></div>
+            <button id="system-prompt-add-btn" type="button" class="primary system-prompt-add-btn">Добавить промт</button>
+          </section>
+          <section class="settings-panel">
+            <h3>Инструменты модели</h3>
+            <p class="hint" id="tools-hint">Здесь можно включить или отключить инструменты для активного пресета.</p>
+            <div id="tools-list" class="tools-list"></div>
+          </section>
+        </div>
+        <div class="settings-tabpanel" id="settings-voice" role="tabpanel" aria-labelledby="settings-tab-voice" tabindex="0" hidden>
+          <section class="settings-panel">
+            <h3>Голос</h3>
+            <label class="toggle-row" for="tts-toggle">
+              <span>
+                <strong class="toggle-title">Озвучка</strong>
+                <span class="toggle-hint" id="tts-toggle-hint">Голосовой вывод Jarvis через OmniVoice</span>
+              </span>
+              <span class="toggle-switch">
+                <input id="tts-toggle" type="checkbox">
+                <span class="toggle-slider"></span>
+              </span>
+            </label>
+            <label class="toggle-row" for="voice-toggle">
+              <span>
+                <strong class="toggle-title">Голосовая активация</strong>
+                <span class="toggle-hint" id="voice-toggle-hint">Wake word: "пятница"</span>
+              </span>
+              <span class="toggle-switch">
+                <input id="voice-toggle" type="checkbox">
+                <span class="toggle-slider"></span>
+              </span>
+            </label>
+            <label class="label" for="voice-asr-select">Движок распознавания речи</label>
+            <select id="voice-asr-select"></select>
+            <p class="hint" id="voice-asr-description">Выберите движок потоковой расшифровки после wake word.</p>
+            <div id="vosk-download-banner" class="vosk-download-banner hidden">
+              <p class="hint">Модель GigaAM не найдена. Голосовой ввод недоступен.</p>
+              <button id="vosk-download-btn" type="button" class="primary">Скачать GigaAM</button>
+              <span id="vosk-download-status" class="vosk-download-status"></span>
+            </div>
+          </section>
+        </div>
+        <div class="settings-tabpanel" id="settings-devices" role="tabpanel" aria-labelledby="settings-tab-devices" tabindex="0" hidden>
+          <section class="settings-panel remote-device-panel">
+            <h3>Другие устройства Jarvis</h3>
+            <p class="hint">Подключите устройство в той же сети. Модель и файловые инструменты работают на этом компьютере. Команды и управление рабочим столом выполняются на выбранном устройстве.</p>
+            <div class="remote-device-host">
+              <strong>Подключить к этому устройству</strong>
+              <p class="hint">Покажите код только тому устройству, которому разрешаете полный доступ к Jarvis.</p>
+              <button id="remote-pair-start-btn" class="ghost" type="button">Показать код подключения</button>
+              <div id="remote-pair-code-wrap" class="remote-pair-code-wrap hidden">
+                <span id="remote-pair-address" class="remote-pair-address"></span>
+                <strong id="remote-pair-code" class="remote-pair-code"></strong>
+                <span id="remote-pair-countdown" class="hint"></span>
+              </div>
+            </div>
+            <div class="remote-discovery-block">
+              <div class="remote-discovery-heading">
+                <strong>Найденные устройства</strong>
+                <button id="remote-discovery-refresh-btn" class="ghost" type="button">Обновить</button>
+              </div>
+              <span id="remote-discovery-status" class="hint" aria-live="polite">Ищу Jarvis в локальной сети…</span>
+              <div id="remote-discovery-list" class="remote-discovery-list"></div>
+            </div>
+            <form id="remote-pair-connect-form" class="remote-pair-connect-form">
+              <strong>Подключиться к другому устройству</strong>
+              <details class="remote-manual-address">
+                <summary>Указать адрес вручную</summary>
+                <label class="label" for="remote-pair-host">Адрес устройства-хозяина</label>
+                <input id="remote-pair-host" class="text-input" type="text" placeholder="192.168.1.25:8765" autocomplete="url">
+              </details>
+              <label class="label" for="remote-pair-code-input">Код из шести цифр</label>
+              <input id="remote-pair-code-input" class="text-input" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="000000" required>
+              <button id="remote-pair-connect-btn" class="primary" type="submit">Подключить Jarvis</button>
+            </form>
+            <div class="remote-device-status-row">
+              <span id="remote-device-status" class="hint" aria-live="polite">Устройство не подключено</span>
+              <button id="remote-pair-disconnect-btn" class="ghost hidden" type="button">Отключить</button>
+            </div>
+          </section>
+        </div>
+        <div class="settings-tabpanel" id="settings-integrations" role="tabpanel" aria-labelledby="settings-tab-integrations" tabindex="0" hidden>
+          <form class="settings-panel" id="phone-relay-form">
+            <h3>Доступ с телефона</h3>
+            <p class="hint" id="phone-relay-status" role="status">Проверяю подключение…</p>
+            <details class="remote-manual-address">
+              <summary>Настроить Cloudflare Worker</summary>
+              <ol class="hint">
+                <li>Создайте ключ кнопкой ниже.</li>
+                <li><a href="https://deploy.workers.cloudflare.com/?url=https%3A%2F%2Fgithub.com%2FNNalyx%2Fj.a.r.v.i.s.-CLI%2Ftree%2Fmain%2Fcloudflare%2Fremote" target="_blank" rel="noopener noreferrer">Разверните Worker в своём аккаунте Cloudflare</a>. После входа мастер может открыть список репозиториев. Нажмите «Clone a public repository via Git URL» и повторите выбор шаблона. Вставьте ключ в <code>JARVIS_HOST_KEY</code>.</li>
+                <li>Вставьте адрес Worker и сохраните настройки.</li>
+              </ol>
+              <button type="button" id="phone-relay-generate" class="ghost">Создать ключ</button>
+              <span class="hint" id="phone-relay-copy-status" role="status"></span>
+            </details>
+            <label for="phone-relay-url" class="label">Адрес Worker</label>
+            <input id="phone-relay-url" class="text-input" type="url" placeholder="https://jarvis-remote.example.workers.dev" maxlength="250" required>
+            <label for="phone-relay-key" class="label">Ключ Worker</label>
+            <input id="phone-relay-key" class="text-input" type="password" autocomplete="off" spellcheck="false" maxlength="64">
+            <label class="toggle-row" for="phone-relay-enabled">
+              <span><strong class="toggle-title">Подключаться при запуске Jarvis</strong></span>
+              <span class="toggle-switch">
+                <input id="phone-relay-enabled" type="checkbox">
+                <span class="toggle-slider"></span>
+              </span>
+            </label>
+            <label class="toggle-row" for="phone-relay-share">
+              <span>
+                <strong class="toggle-title">Синхронизировать чаты с телефоном</strong>
+                <span class="toggle-hint">Показывает историю, контекст и ход работы на сопряжённом телефоне.</span>
+              </span>
+              <span class="toggle-switch">
+                <input id="phone-relay-share" type="checkbox">
+                <span class="toggle-slider"></span>
+              </span>
+            </label>
+            <label class="toggle-row" for="phone-relay-agent">
+              <span>
+                <strong class="toggle-title">Разрешить запуск агента с телефона</strong>
+                <span class="toggle-hint">Агент получает доступ к инструментам активного пресета на Mac.</span>
+              </span>
+              <span class="toggle-switch">
+                <input id="phone-relay-agent" type="checkbox">
+                <span class="toggle-slider"></span>
+              </span>
+            </label>
+            <div class="settings-actions">
+              <button type="submit" class="primary">Сохранить</button>
+              <button type="button" id="phone-relay-invite" class="ghost" disabled>Показать QR</button>
+              <button type="button" id="phone-relay-revoke" class="ghost" disabled>Отключить телефон</button>
+            </div>
+            <div class="phone-relay-invite" id="phone-relay-code" hidden>
+              <img id="phone-relay-qr" alt="QR для подключения телефона" width="192" height="192">
+              <p class="hint">Откройте QR камерой телефона. Код действует 3 минуты и используется один раз.</p>
+              <button type="button" id="phone-relay-copy-link" class="ghost">Скопировать ссылку</button>
+            </div>
+          </form>
+          <form class="settings-panel" id="brave-search-form">
+            <h3>Brave Search API</h3>
+            <label class="toggle-row" for="brave-search-enabled">
+              <span>
+                <strong class="toggle-title">Использовать Brave</strong>
+                <span class="toggle-hint">Следующий провайдер, если поиск через Chrome не дал подходящих результатов.</span>
+              </span>
+              <span class="toggle-switch">
+                <input id="brave-search-enabled" type="checkbox" disabled>
+                <span class="toggle-slider"></span>
+              </span>
+            </label>
+            <label class="label" for="brave-api-key-input">API-ключ</label>
+            <input id="brave-api-key-input" class="text-input" type="password" autocomplete="off" spellcheck="false" placeholder="Вставьте ключ Brave Search" disabled>
+            <p class="hint" id="brave-search-status" role="status">Загрузка…</p>
+            <div class="settings-actions">
+              <button id="brave-search-save-btn" type="submit" class="primary" disabled>Сохранить</button>
+              <button id="brave-search-clear-btn" type="button" class="ghost hidden">Убрать ключ</button>
+            </div>
+          </form>
+          <section class="settings-panel">
+            <h3>Telegram-аккаунт</h3>
+            <p class="hint" id="telegram-account-hint">Управление личным Telegram-аккаунтом через Telethon.</p>
+            <div id="telegram-account-status" class="telegram-account-status">Загрузка статуса...</div>
+            <div class="settings-actions">
+              <button id="telegram-account-setup-btn" type="button" class="primary">Подключить Telegram</button>
+              <button id="telegram-account-disconnect-btn" type="button" class="ghost hidden">Отключить</button>
+            </div>
+          </section>
+        </div>
+        <div class="settings-tabpanel" id="settings-updates" role="tabpanel" aria-labelledby="settings-tab-updates" tabindex="0" hidden>
+          <section class="settings-panel">
+            <h3>llama.cpp · Apple Silicon</h3>
+            <p class="hint">Проверка свежих официальных prerelease-сборок llama.cpp для Mac с чипом Apple. Обновление ставится в отдельную папку, а активные пресеты JARVIS переключаются на неё.</p>
+            <div id="llama-update-status" class="hint" aria-live="polite">Версия ещё не проверена.</div>
+            <div class="settings-actions">
+              <button id="llama-update-check-btn" type="button" class="ghost">Проверить сборку</button>
+              <button id="llama-update-apply-btn" type="button" class="primary hidden">Установить</button>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <dialog id="action-dialog" class="action-dialog jarvis-surface" aria-labelledby="action-dialog-title">
+    <form method="dialog">
+      <h2 id="action-dialog-title"></h2>
+      <p id="action-dialog-description" class="hint" hidden></p>
+      <input id="action-dialog-input" class="text-input" type="text" aria-label="Название чата" hidden>
+      <div id="action-dialog-choices" class="action-dialog-choices"></div>
+      <div class="action-dialog-actions">
+        <button type="submit" class="surface-action" value="" formnovalidate>Отмена</button>
+        <button id="action-dialog-submit" type="submit" class="primary" value="confirm">Подтвердить</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="voice-overlay" class="voice-overlay hidden" aria-hidden="true">
+    <div class="voice-card">
+      <div class="voice-kicker">Голосовой режим</div>
+      <div id="voice-overlay-status" class="voice-overlay-status">Слушаю команду...</div>
+      <div id="voice-overlay-meter" class="voice-audio-meter voice-audio-meter-large" role="img" aria-label="Уровень звука"></div>
+      <div id="voice-overlay-transcript" class="voice-overlay-transcript">...</div>
+      <div class="voice-overlay-hint">Скажите "пятница", затем продиктуйте запрос. После паузы он отправится автоматически.</div>
+    </div>
+  </div>
+
+  <!-- Модальное окно ask_user -->
+  <div id="user-prompt-modal" class="user-prompt-modal hidden" aria-hidden="true">
+    <div class="user-prompt-backdrop"></div>
+    <div class="user-prompt-card jarvis-surface">
+      <div class="user-prompt-kicker">Требуется ваш ответ</div>
+      <div id="user-prompt-question" class="user-prompt-question">Вопрос агента...</div>
+      <textarea id="user-prompt-input" class="user-prompt-input" rows="3" placeholder="Введите ответ..."></textarea>
+      <div class="user-prompt-actions">
+        <button id="user-prompt-cancel-btn" type="button" class="ghost">Отмена</button>
+        <button id="user-prompt-submit-btn" type="button" class="primary">Ответить</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Модальное окно настройки Telegram-аккаунта -->
+  <div id="telegram-setup-modal" class="telegram-setup-modal hidden" aria-hidden="true">
+    <div class="telegram-setup-backdrop"></div>
+    <div class="telegram-setup-card jarvis-surface">
+      <div class="panel-title-row">
+        <div class="panel-title">Подключение Telegram</div>
+        <button id="telegram-setup-close-btn" type="button" class="icon-action" aria-label="Закрыть">×</button>
+      </div>
+
+      <div id="telegram-setup-step-credentials" class="telegram-setup-step">
+        <p class="hint">Введите данные из <a href="https://my.telegram.org/apps" target="_blank" rel="noopener">my.telegram.org/apps</a>.</p>
+        <form id="telegram-setup-form" class="telegram-setup-form">
+          <label class="label" for="telegram-api-id">API ID</label>
+          <input id="telegram-api-id" class="text-input" type="number" placeholder="12345" required>
+
+          <label class="label" for="telegram-api-hash">API Hash</label>
+          <input id="telegram-api-hash" class="text-input" type="text" placeholder="abcdef..." required>
+
+          <label class="label" for="telegram-phone">Номер телефона</label>
+          <input id="telegram-phone" class="text-input" type="tel" placeholder="+79001234567" required>
+
+          <p class="form-error hidden" id="telegram-setup-error"></p>
+          <button id="telegram-send-code-btn" type="submit" class="primary">Отправить код</button>
+        </form>
+      </div>
+
+      <div id="telegram-setup-step-code" class="telegram-setup-step hidden">
+        <p class="hint">Введите код подтверждения, полученный в Telegram.</p>
+        <form id="telegram-code-form" class="telegram-setup-form">
+          <label class="label" for="telegram-code">Код подтверждения</label>
+          <input id="telegram-code" class="text-input" type="text" placeholder="12345" required>
+
+          <p class="form-error hidden" id="telegram-code-error"></p>
+          <button id="telegram-confirm-code-btn" type="submit" class="primary">Подтвердить</button>
+        </form>
+      </div>
+
+      <div id="telegram-setup-step-2fa" class="telegram-setup-step hidden">
+        <p class="hint">У вас включена двухфакторная аутентификация. Введите пароль.</p>
+        <form id="telegram-2fa-form" class="telegram-setup-form">
+          <label class="label" for="telegram-2fa-password">Пароль 2FA</label>
+          <input id="telegram-2fa-password" class="text-input" type="password" placeholder="Пароль" required>
+
+          <p class="form-error hidden" id="telegram-2fa-error"></p>
+          <button id="telegram-confirm-2fa-btn" type="submit" class="primary">Подтвердить</button>
+        </form>
+      </div>
+
+      <div id="telegram-setup-step-success" class="telegram-setup-step hidden">
+        <p class="hint" id="telegram-setup-success-text">Аккаунт подключён.</p>
+        <button id="telegram-setup-finish-btn" type="button" class="primary">Готово</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Модальное окно системного промта -->
+  <div id="system-prompt-modal" class="system-prompt-modal hidden" aria-hidden="true">
+    <div class="system-prompt-backdrop"></div>
+    <div class="system-prompt-card jarvis-surface">
+      <div class="panel-title-row">
+        <div class="panel-title" id="system-prompt-modal-title">Новый промт</div>
+        <button id="system-prompt-modal-close-btn" type="button" class="icon-action" aria-label="Закрыть">×</button>
+      </div>
+      <form id="system-prompt-form" class="system-prompt-form">
+        <label class="label" for="system-prompt-name">Название</label>
+        <input id="system-prompt-name" class="text-input" type="text" placeholder="Например: Код-ревьюер" required>
+        <label class="label" for="system-prompt-content">Промт</label>
+        <textarea id="system-prompt-content" class="system-prompt-content" rows="10" placeholder="Введите системный промт..." required></textarea>
+        <p class="form-error hidden" id="system-prompt-error"></p>
+        <div class="user-prompt-actions">
+          <button id="system-prompt-cancel-btn" type="button" class="ghost">Отмена</button>
+          <button id="system-prompt-save-btn" type="submit" class="primary">Сохранить</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Модальное окно обновления приложения -->
+  <div id="update-modal" class="update-modal hidden" aria-hidden="true">
+    <div class="update-modal-backdrop"></div>
+    <div class="update-modal-card jarvis-surface">
+      <div class="update-modal-kicker">Доступно обновление</div>
+      <div class="update-modal-title">Новая версия Jarvis CLI</div>
+      <p class="hint update-modal-hint">
+        На GitHub опубликована обновлённая версия приложения.
+        Хотите установить её сейчас? Приложение перезапустится автоматически.
+      </p>
+      <div class="update-modal-meta">
+        <span>Текущая: <code id="update-current-version">—</code></span>
+        <span>Новая: <code id="update-latest-version">—</code></span>
+      </div>
+      <p id="update-error" class="form-error hidden"></p>
+      <div class="update-modal-actions">
+        <button id="update-later-btn" type="button" class="ghost">Позже</button>
+        <button id="update-now-btn" type="button" class="primary">Обновить</button>
+      </div>
+    </div>
+  </div>
+
+  <template id="message-template">
+    <article class="message">
+      <div class="message-role"></div>
+      <div class="message-body"></div>
+      <div class="message-actions">
+        <button type="button" class="message-action copy-action" aria-label="Скопировать">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
+            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+          </svg>
+          <span>Скопировать</span>
+        </button>
+        <button type="button" class="message-action edit-action" aria-label="Изменить">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>
+            <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>
+          </svg>
+          <span>Изменить</span>
+        </button>
+      </div>
+    </article>
+  </template>
+
+  <script src="/static/vendor/highlight.min.js"></script> <!-- локально: работает офлайн -->
+  <script src="/phone-session.js?v=1ea5de13e91d5e43"></script>
+  <script src="/phone-app.js?v=1ea5de13e91d5e43"></script>
+  <script src="/static/app.js?v=1ea5de13e91d5e43"></script>
+</body>
 </html>

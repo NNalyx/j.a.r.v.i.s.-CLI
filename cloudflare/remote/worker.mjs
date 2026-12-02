@@ -17,6 +17,19 @@ function hex(bytes) {
   return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
+function phoneCookie(token) {
+  return `${COOKIE}=${token}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=${PHONE_LIFETIME}; Expires=${new Date(Date.now() + PHONE_LIFETIME * 1000).toUTCString()}`;
+}
+
+async function importDeviceKey(key) {
+  if (key?.kty !== "EC" || key.crv !== "P-256" || !/^[\w-]{43}$/.test(key.x || "") || !/^[\w-]{43}$/.test(key.y || "")) {
+    throw new Error("Invalid device key");
+  }
+  const publicKey = { kty: key.kty, crv: key.crv, x: key.x, y: key.y };
+  const verifier = await crypto.subtle.importKey("jwk", publicKey, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+  return { publicKey, verifier };
+}
+
 async function body(request) {
   const reader = request.body?.getReader();
   if (!reader) return {};
@@ -46,7 +59,7 @@ export default {
     }
     const response = await env.ASSETS.fetch(request);
     const headers = new Headers(response.headers);
-    headers.set("Content-Security-Policy", "default-src 'self'; connect-src 'self' wss://" + url.host + "; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+    headers.set("Content-Security-Policy", "default-src 'self'; connect-src 'self' wss://" + url.host + "; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
     headers.set("Referrer-Policy", "no-referrer");
     headers.set("X-Content-Type-Options", "nosniff");
     headers.set("Cache-Control", "no-store");
@@ -86,7 +99,7 @@ export class JarvisRelay extends DurableObject {
       return json({ error: "Origin rejected." }, 403);
     }
     if (pathname === "/relay/claim" && request.method === "POST") {
-      const invite = (await body(request))?.invite;
+      const { invite, key } = await body(request) || {};
       if (!TOKEN.test(invite || "")) return json({ error: "Invalid invite." }, 400);
       if (!this.ctx.getWebSockets("host").some(socket => socket.readyState === WebSocket.OPEN)) {
         return json({ error: "Jarvis is offline." }, 503);
@@ -94,6 +107,14 @@ export class JarvisRelay extends DurableObject {
       const hash = hex(await digest(invite));
       const token = hex(crypto.getRandomValues(new Uint8Array(32)));
       const phone = { id: crypto.randomUUID(), hash: hex(await digest(token)), until: Date.now() + PHONE_LIFETIME * 1000 };
+      if (key !== undefined) {
+        try {
+          const { publicKey } = await importDeviceKey(key);
+          Object.assign(phone, { publicKey, remembered: true });
+        } catch {
+          return json({ code: "invalid_key" }, 400);
+        }
+      }
       const claimed = await this.ctx.storage.transaction(async txn => {
         const pending = await txn.get("invite");
         if (!pending || pending.until <= Date.now() || pending.hash !== hash) return false;
@@ -103,24 +124,68 @@ export class JarvisRelay extends DurableObject {
       });
       if (!claimed) return json({ error: "Invite expired or already used." }, 403);
       for (const socket of this.ctx.getWebSockets("phone")) socket.close(4003, "Phone replaced");
-      return json({ ok: true }, 200, {
-        "Set-Cookie": `${COOKIE}=${token}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=${PHONE_LIFETIME}`,
-      });
+      return json({ ok: true }, 200, { "Set-Cookie": phoneCookie(token) });
     }
-    if (["/relay/phone", "/relay/session"].includes(pathname) && request.method === "GET") {
+    if (pathname === "/relay/recover" && request.method === "POST") {
+      const { timestamp, signature } = await body(request) || {};
+      if (!Number.isSafeInteger(timestamp) || Math.abs(Date.now() - timestamp) > 120000
+          || typeof signature !== "string" || !/^[a-f0-9]{128}$/.test(signature)) {
+        return json({ code: "invalid_proof" }, 400);
+      }
+      const phone = await this.ctx.storage.get("phone");
+      if (!phone?.publicKey || (!phone.remembered && phone.until <= Date.now())) return json({ code: "pair_required" }, 403);
+      const { verifier } = await importDeviceKey(phone.publicKey);
+      const bytes = Uint8Array.from(signature.match(/../g), value => parseInt(value, 16));
+      const proof = encoder.encode(JSON.stringify(["jarvis-phone-recover", origin, timestamp]));
+      if (!await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, verifier, bytes, proof)) {
+        return json({ code: "pair_required" }, 403);
+      }
+      const token = hex(crypto.getRandomValues(new Uint8Array(32)));
+      const hash = hex(await digest(token));
+      const recovered = await this.ctx.storage.transaction(async txn => {
+        const current = await txn.get("phone");
+        if (!current || current.id !== phone.id || (!current.remembered && current.until <= Date.now())) return 403;
+        if (timestamp <= (current.recoveredAt || 0)) return 409;
+        await txn.put("phone", { ...current, hash, until: Date.now() + PHONE_LIFETIME * 1000, recoveredAt: timestamp, remembered: true });
+        return 200;
+      });
+      if (recovered === 403) return json({ code: "pair_required" }, 403);
+      if (recovered === 409) return json({ code: "recovery_in_progress" }, 409);
+      return json({ ok: true }, 200, { "Set-Cookie": phoneCookie(token) });
+    }
+    if (["/relay/phone", "/relay/session", "/relay/device"].includes(pathname)) {
       const token = (request.headers.get("Cookie") || "").split(";").map(item => item.trim())
         .find(item => item.startsWith(COOKIE + "="))?.slice(COOKIE.length + 1);
       if (TOKEN.test(token || "")) {
         const hash = hex(await digest(token));
         const phone = await this.ctx.storage.get("phone");
         if (phone && phone.until > Date.now() && phone.hash === hash) {
-          if (pathname === "/relay/session") return json({ ok: true });
+          if (pathname === "/relay/session" && request.method === "GET") return json({ ok: true, device_saved: Boolean(phone.remembered) });
+          if (pathname === "/relay/device" && request.method === "POST") {
+            const { key } = await body(request) || {};
+            let publicKey;
+            try {
+              ({ publicKey } = await importDeviceKey(key));
+            } catch {
+              return json({ code: "invalid_key" }, 400);
+            }
+            const saved = await this.ctx.storage.transaction(async txn => {
+              const current = await txn.get("phone");
+              if (!current || current.id !== phone.id || current.hash !== hash || current.until <= Date.now()) return false;
+              if (current.publicKey && (current.publicKey.x !== publicKey.x || current.publicKey.y !== publicKey.y)) return false;
+              await txn.put("phone", { ...current, publicKey, remembered: true });
+              return true;
+            });
+            return saved ? json({ ok: true }) : json({ code: "device_conflict" }, 409);
+          }
+          if (pathname !== "/relay/phone" || request.method !== "GET") return json({ code: "unknown_route" }, 404);
+          if (request.headers.get("Origin") !== origin) return json({ error: "Origin rejected." }, 403);
           if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") return json({ error: "WebSocket required." }, 426);
           for (const socket of this.ctx.getWebSockets("phone")) socket.close(4002, "Replaced");
           return this.upgrade(request, "phone", phone);
         }
       }
-      return json({ error: "Pair a phone on your Mac." }, 403);
+      return json({ code: "pair_required" }, 403);
     }
     return json({ error: "Unknown route." }, 404);
   }
@@ -146,24 +211,40 @@ export class JarvisRelay extends DurableObject {
     }
   }
 
-  webSocketMessage(socket, message) {
+  async webSocketMessage(socket, message) {
     const sender = socket.deserializeAttachment();
     if (typeof message !== "string" || message.length > 16000) return socket.close(1009, "Message too large");
     let frame;
     try { frame = JSON.parse(message); } catch { return socket.close(1003, "Invalid message"); }
     if (!frame || typeof frame !== "object") return socket.close(1003, "Invalid message");
     if (sender.role === "phone") {
-      if (Date.now() >= sender.until) return socket.close(4003, "Session expired");
-      if (!["chat", "stop"].includes(frame.type)) return socket.close(1003, "Unknown action");
+      const session = await this.ctx.storage.get("phone");
+      if (socket.readyState !== WebSocket.OPEN) return;
+      if (Date.now() >= sender.until || session?.id !== sender.grant) return socket.close(4003, "Session expired");
+      if (frame.type === "ping") {
+        const online = this.ctx.getWebSockets("host").some(ws => ws.readyState === WebSocket.OPEN);
+        return socket.send(JSON.stringify({ type: "status", online }));
+      }
+      if (!["chat", "stop", "sync", "answer", "ui", "ui_part"].includes(frame.type)) return socket.close(1003, "Unknown action");
       const host = this.ctx.getWebSockets("host").find(ws => ws.readyState === WebSocket.OPEN);
-      if (!host) return socket.send(JSON.stringify({ type: "error", text: "Jarvis is offline." }));
-      host.send(JSON.stringify({ peer: sender.id, grant: sender.grant, type: frame.type, text: frame.text }));
+      if (!host) {
+        socket.send(JSON.stringify({ type: "status", online: false }));
+        if (frame.type === "ui") return socket.send(JSON.stringify({ type: "ui", data: {
+          request: frame.request, status: 503, part: JSON.stringify({ detail: "Jarvis на Mac сейчас офлайн." }), last: true,
+        } }));
+        return socket.send(JSON.stringify({ type: "error", text: "Jarvis is offline." }));
+      }
+      const payload = { peer: sender.id, grant: sender.grant, type: frame.type };
+      if (frame.type === "ui") Object.assign(payload, { request: frame.request, operation: frame.operation, args: frame.args });
+      else if (frame.type === "ui_part") Object.assign(payload, { request: frame.request, text: frame.text, first: frame.first, last: frame.last });
+      else Object.assign(payload, { text: frame.text, chat: frame.chat, revision: frame.revision, prompt_id: frame.prompt_id });
+      host.send(JSON.stringify(payload));
       return;
     }
     for (const phone of this.ctx.getWebSockets("phone")) {
       const receiver = phone.deserializeAttachment();
       if (phone.readyState === WebSocket.OPEN && receiver.until > Date.now() && receiver.id === frame.peer) {
-        phone.send(JSON.stringify({ type: frame.type, text: frame.text }));
+        phone.send(JSON.stringify({ type: frame.type, text: frame.text, data: frame.data }));
       }
     }
   }
@@ -174,7 +255,7 @@ export class JarvisRelay extends DurableObject {
       this.broadcastStatus(this.ctx.getWebSockets("host").some(ws => ws !== socket && ws.readyState === WebSocket.OPEN));
     } else {
       const host = this.ctx.getWebSockets("host").find(ws => ws.readyState === WebSocket.OPEN);
-      if (host) host.send(JSON.stringify({ type: "stop", peer: sender.id }));
+      if (host) host.send(JSON.stringify({ type: "disconnect", peer: sender.id }));
     }
   }
 

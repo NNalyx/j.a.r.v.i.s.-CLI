@@ -77,6 +77,7 @@ class QwenAgent:
         # Optional web-app hook for automatic context compaction. It is set only
         # while a streamed desktop chat turn is running.
         self.context_compaction_handler = None
+        self.active_user_message_index: Optional[int] = None
         self.last_active_file_path: Optional[str] = None
         self._stop_requested = threading.Event()
         self._active_stream_response = None
@@ -147,6 +148,8 @@ class QwenAgent:
             # Temperature/top_p/min_p are kept because they are vectorized.
             for key in ("repeat_penalty", "frequency_penalty", "presence_penalty", "penalty_last_n"):
                 adjusted.pop(key, None)
+        if self.backend in {"llama-server", "edge0-strata"} and adjusted.get("stream"):
+            adjusted["return_progress"] = True
         return adjusted
 
     def _log_request(self, payload: Dict[str, Any], tag: str = "request") -> None:
@@ -287,10 +290,23 @@ class QwenAgent:
 
     def _build_system_prompt(self) -> str:
         """Build system prompt with user memory context"""
+        addressing = (
+            "Use the user's name naturally when directly addressing them, if it is known from the conversation or memory. "
+            "If it is unknown, omit the form of address. Never call the user Sir, сэр, or any equivalent title."
+        )
+        attachments = """
+## Chat attachments
+In the Jarvis desktop or paired browser chat, when the user asks to receive a file, photo or screenshot, create or locate the requested file first.
+In your final answer, add one separate line per attachment: JARVIS_ATTACHMENT: "/absolute/path/to/file.png"
+The value after the colon must be a JSON string with the exact absolute local path. Write each line outside code fences.
+The chat renders the file separately. Keep any explanation in ordinary prose and omit local paths from that prose.
+Attach only files the user requested or that you created to deliver their task. Never attach credentials or private keys.
+You can attach up to five files, each up to 20 MiB.
+"""
         # Кастомный профиль из настроек полностью заменяет встроенный промт.
         custom_prompt = config_manager.get_active_custom_system_prompt()
         if custom_prompt:
-            return custom_prompt
+            return f"{custom_prompt}\n\nRequired addressing rule, which takes precedence over earlier tone instructions: {addressing}\n{attachments}"
 
         if getattr(self, "system_prompt_mode", "full") == "none":
             return ""
@@ -310,7 +326,7 @@ class QwenAgent:
         base_prompt = f"""You are Jarvis (Friday), a local expert coding and system assistant on {platform_name}.
 
 ## Identity and tone
-- Address the user as **Sir** (1-2 times per response).
+- {addressing}
 - Be concise, professional, and direct. No filler, no unnecessary apologies.
 - Respond in the user's language (Russian by default).
 
@@ -343,6 +359,7 @@ Messages prefixed `!PH` arrive from the owner's phone via Telegram while Jarvis 
 - Internal reasoning belongs in МЫСЛЬ blocks. The user does not see them.
 - Final answers must be concise and contain only the result/status. Do NOT paste raw tool args, full tracebacks, step-by-step plans, or file contents.
 - If something failed: state the cause and the fix in one sentence.
+{attachments}
 
 ## Memory
 Relevant saved memories are retrieved for each new user message and inserted into that turn's context. Do not call manage_memory to retrieve already supplied context.
@@ -352,13 +369,13 @@ Relevant saved memories are retrieved for each new user message and inserted int
         if IS_MACOS:
             platform_block = """
 ## macOS command priorities
-- `run_cmd` is primary: `open`, `pkill -x App`, `osascript`, `ls`, `cp`, `rm`, `mv`, `mkdir`, `find`, `mdfind`, `ps aux`, `lsof -i :PORT`, `curl`.
+- `run_cmd` is primary: `open`, `osascript`, `ls`, `cp`, `rm`, `mv`, `mkdir`, `find`, `mdfind`, `ps aux`, `lsof -i :PORT`, `curl`.
 - GUI automation: `launch_app` first, then AppleScript via `run_cmd`. Use `take_screenshot` only for visual confirmation.
 """
         else:
             platform_block = """
 ## Windows command priorities
-- `run_cmd` is primary: `start`, `explorer`, `taskkill /F /IM app.exe`, `dir`, `copy`, `del`, `move`, `mkdir`, `systeminfo`, `tasklist`.
+- `run_cmd` is primary: `start`, `explorer`, `dir`, `copy`, `del`, `move`, `mkdir`, `systeminfo`, `tasklist`.
 - GUI automation: `launch_app` first, then `get_app_context` / `do_action_in_app`. Use `take_screenshot` only for visual confirmation.
 - For C# interop passed to PowerShell `Add-Type`, use the real `[StructLayout(LayoutKind.Sequential)]` attribute; `[Struct(...)]` is invalid. Check native structure field sizes before running interop code.
 """
@@ -437,6 +454,7 @@ Planning is optional. Do NOT create a plan automatically for every request.
 - If you have made 5+ tool calls on the same subtask without clear progress, stop and ask the user.
 
 ## Servers and background processes
+- When restarting a project, stop its managed task or identify its exact PID by checking the command line, project path, or listening port. Stop only the verified PID. Never kill by executable name, especially shared runtimes such as Python or Node, because that can stop Jarvis's own model and unrelated apps.
 - Before starting a server, check the port is free (`lsof -i :PORT` on macOS, `netstat -ano | findstr :PORT` on Windows).
 - After `run_background_task`, verify the process is running (read log or use `lsof`/`ps`).
 - A successful `curl` to `/` does NOT prove the server works. Test the actual endpoint you changed and inspect the body.
@@ -988,7 +1006,7 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
             role = message["role"]
             content = message.get("content")
             if isinstance(content, list):
-                # Edge0's active text backend does not accept image input.
+                # The counting endpoint does not include the vision embeddings.
                 if any(part.get("type") not in ("text", "input_text", None) for part in content):
                     return None
                 content = "".join(part.get("text", "") for part in content)
@@ -1045,6 +1063,15 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
                 "used": cached,
                 "source": self.last_exact_context_source or "server_timings",
             }
+
+        if any(
+            part.get("type") in {"image_url", "input_image", "image"}
+            for message in messages if isinstance(message.get("content"), list)
+            for part in message["content"] if isinstance(part, dict)
+        ):
+            if cached is not None and self.last_exact_context_fingerprint == fingerprint:
+                return {"used": cached, "source": self.last_exact_context_source or "server_timings"}
+            return None
 
         if self.backend == "edge0-strata":
             try:
@@ -1113,16 +1140,30 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
         """
         return len(text) // 4
 
-    def _estimate_prompt_tokens(self) -> int:
+    def _estimate_prompt_tokens(self, messages=None) -> int:
         """Приблизительная оценка размера текущего промпта в токенах."""
-        try:
-            prompt_text = json.dumps(self._build_server_safe_messages(), ensure_ascii=False)
-        except Exception:
+        text_messages = []
+        image_count = 0
+        if messages is None:
             try:
-                prompt_text = json.dumps(getattr(self, "messages", []), ensure_ascii=False)
+                messages = self._build_server_safe_messages()
             except Exception:
-                prompt_text = ""
-        return max(1, self._estimate_tokens(prompt_text))
+                messages = self.messages
+        for message in messages:
+            content = message.get("content")
+            if isinstance(content, list):
+                parts = []
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") in {"image_url", "input_image", "image"}:
+                        image_count += 1
+                    else:
+                        parts.append(part)
+                message = {**message, "content": parts}
+            text_messages.append(message)
+        prompt_text = json.dumps(text_messages, ensure_ascii=False, default=str)
+        # Estimate the vision embeddings once per image, regardless of the
+        # size of its transport encoding. The Edge0 preset caps them at 1024.
+        return max(1, self._estimate_tokens(prompt_text) + image_count * 1024)
 
     def _build_fallback_timings(
         self,
@@ -1549,7 +1590,7 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
                 return ToolResult(False, None, f"Remote tool execution failed: {exc}")
 
         if tool_name not in TOOLS_MAP:
-            return ToolResult(False, None, f"Инструмент '{tool_name}' не найден")
+            return ToolResult(False, None, f"Tool '{tool_name}' was not found")
 
         # Защита от повторов: если этот вызов уже падал в текущем ходе, не повторяем
         if self._is_repeated_failure(tool_name, args):
@@ -1953,7 +1994,7 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
     def _poll_slots_progress(self, stop_event: threading.Event, max_tokens: int = 10000) -> None:
         """Опрос /slots llama-server для отображения реального прогресса prefill и decode."""
         slots_url = f"{self.base_url}/slots"
-        last_prefill_percent = -1
+        last_prefill = None
         last_decode_percent = -1
         prefill_done_reported = False
         stable_count = 0
@@ -1963,6 +2004,8 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
                 resp = requests.get(slots_url, timeout=2)
                 resp.raise_for_status()
                 data = resp.json()
+                if stop_event.is_set():
+                    break
                 slots = data.get("value") if isinstance(data, dict) else data
                 if not isinstance(slots, list):
                     time.sleep(0.2)
@@ -1998,34 +2041,35 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
                 n_decoded = int(next_token.get("n_decoded", 0))
                 n_remain = int(next_token.get("n_remain", -1))
 
-                # --- Фаза prefill (обработка контекста) ---
-                if total > 0 and processed < total:
-                    percent = min(99, int(processed * 100 / total))
-                    if percent != last_prefill_percent:
-                        UI.print_prompt_progress(percent)
-                        last_prefill_percent = percent
-                    prefill_done_reported = False
-                else:
-                    # Prefill закончен. Сообщаем 100% один раз.
+                # Some builds expose the current prompt length in /slots, which
+                # only becomes the full length when decoding starts.
+                cached = max(0, int(slot.get("n_prompt_tokens_cache") or 0))
+                processed = max(0, processed)
+                ready = cached + processed
+                if n_decoded > 0:
                     if not prefill_done_reported:
-                        UI.print_prompt_progress(100)
+                        effective_total = last_prefill[2] if last_prefill and last_prefill[2] else max(total, ready)
+                        if effective_total > 0:
+                            UI.print_prompt_progress(100, effective_total, effective_total, cached)
+                        else:
+                            UI.print_prompt_progress(100)
                         prefill_done_reported = True
 
                     # --- Фаза decode (генерация ответа) ---
                     # n_remain: -1 == бесконечность, иначе сколько токенов осталось.
-                    if n_decoded > 0 or n_remain >= 0:
-                        if n_remain >= 0:
-                            total_gen = n_decoded + n_remain
-                        else:
-                            # Бесконечная генерация — ориентируемся на max_tokens.
-                            total_gen = n_decoded + max_tokens
-                        decode_percent = min(100, int(n_decoded * 100 / total_gen)) if total_gen > 0 else 0
-                    else:
-                        decode_percent = 0
+                    total_gen = n_decoded + (n_remain if n_remain >= 0 else max_tokens)
+                    decode_percent = min(100, n_decoded * 100 // total_gen)
 
                     if decode_percent != last_decode_percent:
                         UI.print_decode_progress(decode_percent)
                         last_decode_percent = decode_percent
+                elif total > 0 or ready > 0:
+                    known_total = total if total > ready else None
+                    percent = int(ready * 100 / known_total) if known_total else None
+                    snapshot = (percent, ready, known_total, cached)
+                    if snapshot != last_prefill:
+                        UI.print_prompt_progress(*snapshot)
+                        last_prefill = snapshot
 
             except Exception:
                 pass
@@ -2077,6 +2121,12 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
         chunk_index = 0
         first_data_time: Optional[float] = None
         UI.print_generation_step()
+        if slot_progress_stop_event is not None and self.backend == "llama-server":
+            threading.Thread(
+                target=self._poll_slots_progress,
+                args=(slot_progress_stop_event,),
+                daemon=True,
+            ).start()
         try:
             while True:
                 if stop_event is not None and stop_event.is_set():
@@ -2134,6 +2184,17 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
 
                 if isinstance(event.get("usage"), dict):
                     latest_usage = event.get("usage")
+
+                progress = event.get("prompt_progress")
+                if isinstance(progress, dict):
+                    total = self._safe_int(progress.get("total"))
+                    processed = self._safe_int(progress.get("processed"))
+                    if total is not None and total > 0 and processed is not None and processed >= 0:
+                        if slot_progress_stop_event is not None:
+                            slot_progress_stop_event.set()
+                        processed = min(processed, total)
+                        cached = self._safe_int(progress.get("cache"))
+                        UI.print_prompt_progress(processed * 100 // total, processed, total, cached)
 
                 choice = (event.get("choices") or [{}])[0]
                 if choice.get("finish_reason") is not None:
@@ -2344,6 +2405,7 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
         allow_native_tool_retry: bool = True,
         stop_event: Optional[threading.Event] = None,
         allow_context_compaction_retry: bool = True,
+        recovery_messages: Optional[List[Dict[str, Any]]] = None,
     ) -> tuple[str, str, List[Dict[str, Any]]]:
         connect_timeout, read_timeout = self._compute_request_timeout(payload)
         stream_metrics: Dict[str, Any] = {"start": time.time(), "first": None}
@@ -2369,17 +2431,6 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
             response.raw.decode_content = True
 
         slot_progress_stop_event = threading.Event()
-        progress_thread: Optional[threading.Thread] = None
-        # /slots есть только у llama-server; для MLX/OptiQ/MTPLX опрос бесполезен
-        # и только создаёт лишнюю нагрузку/ошибки в логе.
-        if stream and not self._is_mlx_like_backend():
-            progress_thread = threading.Thread(
-                target=self._poll_slots_progress,
-                args=(slot_progress_stop_event,),
-                daemon=True
-            )
-            progress_thread.start()
-
         try:
             response.raise_for_status()
         except requests.exceptions.HTTPError as error:
@@ -2397,6 +2448,26 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
                     error_response.close()
                 except Exception:
                     pass
+
+            if response.status_code == 503:
+                try:
+                    error_code = response.json().get("error", {}).get("code")
+                except (ValueError, AttributeError):
+                    error_code = None
+                self._perf_log("model_unavailable", {"status_code": 503, "code": error_code})
+                if error_code == "engine_exited":
+                    raise RuntimeError(
+                        "Движок модели завершился (HTTP 503). "
+                        "Перезапусти модель, чтобы продолжить из текущего чата."
+                    ) from error
+
+            if payload.get("return_progress") and "return_progress" in error_body:
+                fallback_payload = dict(payload)
+                fallback_payload.pop("return_progress")
+                return self._send_completion_request(
+                    fallback_payload, stream, show_thinking, allow_native_tool_retry,
+                    stop_event, allow_context_compaction_retry, recovery_messages,
+                )
 
             # Some servers (older llama-server builds) reject stream_options.
             if payload.get("stream_options") and (
@@ -2416,6 +2487,7 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
                     allow_native_tool_retry=allow_native_tool_retry,
                     stop_event=stop_event,
                     allow_context_compaction_retry=allow_context_compaction_retry,
+                    recovery_messages=recovery_messages,
                 )
             if allow_context_compaction_retry and self._is_context_length_error(error, error_body):
                 compact_context = getattr(self, "context_compaction_handler", None)
@@ -2425,9 +2497,11 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
                     except Exception as compact_error:
                         self._perf_log("context_compaction_retry_failed", {"error": str(compact_error)})
                         compacted = False
+                    if stop_event is not None and stop_event.is_set():
+                        return "", "", []
                     if compacted:
                         retry_payload = dict(payload)
-                        retry_payload["messages"] = self._build_server_safe_messages()
+                        retry_payload["messages"] = self._build_server_safe_messages() + (recovery_messages or [])
                         self._log_request(retry_payload, tag="chat_request_after_context_compaction")
                         return self._send_completion_request(
                             retry_payload,
@@ -2523,7 +2597,8 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
         self,
         stream: bool,
         show_thinking: bool,
-        stop_event: Optional[threading.Event] = None
+        stop_event: Optional[threading.Event] = None,
+        report_prompt_progress: bool = True,
     ) -> tuple[str, str, List[Dict[str, Any]]]:
         retry_messages = self._build_server_safe_messages()
         retry_messages.append({
@@ -2557,6 +2632,8 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
         if stream:
             retry_payload["stream_options"] = {"include_usage": True}
         retry_payload = self._prepare_payload_for_backend(retry_payload)
+        if not report_prompt_progress:
+            retry_payload.pop("return_progress", None)
         self._log_request(retry_payload, tag="retry_request")
 
         retry_connect_timeout, retry_read_timeout = self._compute_request_timeout(retry_payload)
@@ -2572,15 +2649,6 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
             self._set_active_stream_response(response)
 
         slot_progress_stop_event = threading.Event()
-        progress_thread: Optional[threading.Thread] = None
-        if stream and not self._is_mlx_like_backend():
-            progress_thread = threading.Thread(
-                target=self._poll_slots_progress,
-                args=(slot_progress_stop_event,),
-                daemon=True
-            )
-            progress_thread.start()
-
         try:
             response.raise_for_status()
         except requests.exceptions.HTTPError as error:
@@ -2590,6 +2658,12 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
                 body_preview = (error.response.text or "")[:500]
             except Exception:
                 body_preview = ""
+            if retry_payload.get("return_progress") and "return_progress" in body_preview:
+                self._clear_active_stream_response(response)
+                response.close()
+                return self._retry_completion_without_native_tools(
+                    stream, show_thinking, stop_event, report_prompt_progress=False,
+                )
             self._perf_log("native_tool_safe_retry_failed", {
                 "status_code": status_code,
                 "body_preview": body_preview,
@@ -2721,9 +2795,9 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
                 })
             self.messages.append({"role": "user", "content": user_content})
 
-        # Сохраняем и передаём модели полную историю чата. Если она превысит
-        # физическое окно контекста модели, сервер вернёт ошибку вместо того,
-        # чтобы приложение молча удалило старые сообщения или изображения.
+        # Tool results can be encoded as user messages by some backends.
+        # Keep the original request boundary for the lifetime of this turn.
+        self.active_user_message_index = len(self.messages) - 1
 
         # Планирование больше не форсируется автоматически. Модель сама решает,
         # вызывать create_plan или нет, на основе system prompt.
@@ -2734,7 +2808,7 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
         last_visible_content = ""
         stored_reasoning = ""
         stopped_by_user = False
-        reasoning_recovery_attempts = 0
+        empty_reply_attempts = 0
         recovery_messages: Optional[List[Dict[str, Any]]] = None
         incomplete_final_recovery_attempts = 0
         recovered_final_prefix = ""
@@ -2758,9 +2832,13 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
                 except Exception as compact_error:
                     self._perf_log("context_compaction_check_failed", {"error": str(compact_error)})
 
+            if self.stop_requested():
+                stopped_by_user = True
+                break
+
             # Параметры запроса (гиперпараметры берутся из активного пресета)
             payload = {
-                "messages": recovery_messages or self._build_server_safe_messages(),
+                "messages": self._build_server_safe_messages() + (recovery_messages or []),
                 "max_tokens": self.max_tokens,
                 "temperature": self.temperature,
                 "top_p": self.top_p,
@@ -2773,6 +2851,7 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
                 "tools": self.get_active_tools_definition(),
                 "tool_choice": "auto"
             }
+            request_recovery = recovery_messages
             recovery_messages = None
             if self.top_k is not None:
                 payload["top_k"] = self.top_k
@@ -2793,7 +2872,8 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
                     stream=stream,
                     show_thinking=show_thinking,
                     allow_native_tool_retry=True,
-                    stop_event=self._stop_requested
+                    stop_event=self._stop_requested,
+                    recovery_messages=request_recovery,
                 )
                 request_timings = self.last_generation_timings or {}
                 self._perf_log("request_timing", {
@@ -2962,7 +3042,7 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
                                 "role": "user",
                                 "content": [
                                     {"type": "text",
-                                     "text": f"Скриншот сделан. Размеры: {result.data.get('width')}x{result.data.get('height')}. Проанализируй изображение:"},
+                                     "text": f"Screenshot captured at {result.data.get('width')}x{result.data.get('height')}. Analyze the attached image."},
                                     screenshot_part
                                 ]
                             })
@@ -3066,26 +3146,25 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
                                 "role": "user",
                                 "content": [
                                     {"type": "text",
-                                     "text": f"Скриншот сделан. Размеры: {result.data.get('width')}x{result.data.get('height')}. Проанализируй изображение:"},
+                                     "text": f"Screenshot captured at {result.data.get('width')}x{result.data.get('height')}. Analyze the attached image."},
                                     screenshot_part
                                 ]
                             })
                         else:
                             self.messages.append({
                                 "role": "user",
-                                "content": f"Результат {tool_name}: {self._format_tool_result_for_model(tool_name, result)}"
+                                "content": f"Tool result {tool_name}: {self._format_tool_result_for_model(tool_name, result)}"
                             })
                     else:
                         self.messages.append({
                             "role": "user",
-                            "content": f"Результат {tool_name}: {self._format_tool_result_for_model(tool_name, result)}"
+                            "content": f"Tool result {tool_name}: {self._format_tool_result_for_model(tool_name, result)}"
                         })
                     if stopped_by_user:
                         break
                     continue
 
-                # Если нет tool_calls — это финальный ответ
-                # Если assistant_content пустой, используем reasoning_content (мысли) как финальный ответ
+                # A reply without tool calls should end the turn with visible text.
                 final_content = self._strip_xml_tool_calls(
                     self._strip_thinking_tags(assistant_content.strip())
                 ) if assistant_content else ""
@@ -3096,8 +3175,7 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
                 ):
                     incomplete_final_recovery_attempts += 1
                     recovered_final_prefix += final_content
-                    recovery_messages = list(payload.get("messages") or [])
-                    recovery_messages.extend([
+                    recovery_messages = [
                         {"role": "assistant", "content": final_content},
                         {
                             "role": "user",
@@ -3107,7 +3185,7 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
                                 "Не вызывай инструменты для этого запроса. Доведи ответ до законченного вида."
                             ),
                         },
-                    ])
+                    ]
                     self._perf_log("incomplete_final_recovery", {
                         "attempt": incomplete_final_recovery_attempts,
                         "finish_reason": self.last_finish_reason,
@@ -3118,38 +3196,25 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
                 if recovered_final_prefix:
                     separator = "" if recovered_final_prefix.endswith((" ", "\n", "—", "-")) or final_content[:1] in ".,;:!?)]}" else " "
                     final_content = recovered_final_prefix + separator + final_content
-                if not final_content and stored_reasoning and reasoning_recovery_attempts < 2:
-                    # Some reasoning models end a turn after emitting only the
-                    # private reasoning channel. Never expose it as the answer;
-                    # ask the model to continue from the same request/tool state.
-                    reasoning_recovery_attempts += 1
-                    recovery_messages = list(payload.get("messages") or [])
-                    recovery_messages.extend([
-                        {
-                            "role": "assistant",
-                            "content": assistant_content or None,
-                            "reasoning_content": stored_reasoning,
-                        },
-                        {
-                            "role": "user",
-                            "content": (
-                                "Продолжай выполнение исходного запроса с текущего места. "
-                                "Если для работы нужен инструмент, вызови его обычным способом. "
-                                "Не выдавай внутренние рассуждения; когда закончишь, напиши "
-                                "пользователю обычный финальный ответ."
-                            ),
-                        },
-                    ])
-                    self._perf_log("reasoning_only_recovery", {
-                        "attempt": reasoning_recovery_attempts,
-                        "previous_finish_reason": self.last_finish_reason,
-                        "reasoning_chars": len(stored_reasoning),
+                if not final_content and empty_reply_attempts < 2:
+                    empty_reply_attempts += 1
+                    recovery_messages = [{
+                        "role": "user",
+                        "content": (
+                            "Продолжи исходную задачу с текущего места, учитывая сохранённые результаты. "
+                            "Вызови инструмент, если работа ещё не закончена. "
+                            "Когда закончишь, дай обычный ответ пользователю."
+                        ),
+                    }]
+                    self._perf_log("empty_reply_recovery", {
+                        "attempt": empty_reply_attempts,
+                        "finish_reason": self.last_finish_reason,
                     })
                     continue
-                if not final_content and stored_reasoning:
-                    final_content = (
-                        "Модель дважды завершила ход, не сформировав финальный ответ. "
-                        "Продолжи запрос, чтобы Jarvis повторил попытку с сохранённым контекстом."
+                if not final_content:
+                    final_content = last_visible_content or (
+                        "Модель завершила ход без ответа после повторных попыток. "
+                        "Переписка и результаты выполненных шагов сохранены."
                     )
 
                 # Защита от стагнации: несколько итераций подряд без нового видимого текста
@@ -3183,6 +3248,8 @@ When `generate_image` succeeds, include the result as: `(image)[/absolute/path/t
             except requests.exceptions.HTTPError as e:
                 AnimationManager.stop()
                 self.clear_stop_request()
+                if self._is_context_length_error(e):
+                    raise RuntimeError("Текущий запрос и результаты шагов превышают окно контекста модели.") from e
                 raise RuntimeError(f"HTTP ошибка: {e.response.status_code}")
             except Exception as e:
                 AnimationManager.stop()

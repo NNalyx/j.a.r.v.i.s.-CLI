@@ -56,13 +56,13 @@ def click_text(text: str, screenshot_path: Optional[str] = None, threshold: floa
             except _ssl_mod.SSLError as e:
                 return ToolResult(
                     False, None,
-                    f"SSL-сертификаты не найдены. Установите сертификаты Python:\n"
+                    f"SSL certificates were not found. Install the Python certificates:\n"
                     f"  open /Applications/Python\\ 3.12/Install\\ Certificates.command\n"
-                    f"Или запустите: venv/bin/python -m pip install --upgrade certifi && "
+                    f"Or run: venv/bin/python -m pip install --upgrade certifi && "
                     f"/Applications/Python\\ 3.12/Install\\ Certificates.command"
                 )
             except Exception as e:
-                return ToolResult(False, None, f"Ошибка инициализации EasyOCR: {str(e)}")
+                return ToolResult(False, None, f"Failed to initialize EasyOCR: {str(e)}")
 
         # Используем последний скриншот если путь не указан
         if screenshot_path is None:
@@ -168,7 +168,7 @@ def click_text(text: str, screenshot_path: Optional[str] = None, threshold: floa
             "scale_factor": float((screenshot_meta or {}).get("scale_factor") or 1.0),
             "screenshot_path": screenshot_path,
             "top_candidates": candidates[:5],
-            "message": f"Клик по тексту '{best_candidate['detected_text']}' в ({click_x}, {click_y})"
+            "message": f"Clicked text '{best_candidate['detected_text']}' at ({click_x}, {click_y})"
         })
 
     except ImportError as e:

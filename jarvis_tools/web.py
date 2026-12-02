@@ -6,29 +6,34 @@ those are reported clearly so the model can use search results or ask for a
 different source.
 """
 import html
+import logging
 import re
 import time
 from difflib import SequenceMatcher
 from html.parser import HTMLParser
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 import requests
 
 from jarvis_core.types import ToolResult
 
-from .google_browser import search_with_user_chrome
 from .utils import (
     _augment_web_error_message,
+    _decode_bing_redirect,
     _format_search_results,
     _search_with_bing,
     _search_with_bing_web,
+    _search_with_brave,
     _search_with_duckduckgo_html,
-    _search_with_gemini_grounding,
+    _search_with_mwmbl,
 )
-from .web_search_settings import get_google_api_key
+from .web_search_settings import get_brave_search_settings
 
 
+_LOGGER = logging.getLogger(__name__)
+_SEARCH_BACKOFF: Dict[str, tuple[int | None, float]] = {}
+_CHROME_SEARCH_TIMEOUT_MS = 9_000
 _MAX_TEXT_CHARS = 4000
 _REQUEST_TIMEOUT = (8, 20)
 _BROWSER_TIMEOUT_MS = 35_000
@@ -61,14 +66,14 @@ _SEARCH_STOP_WORDS = {
 }
 _SEARCH_INTENT_ROOTS = {"погод", "прогноз", "weather", "forecast"}
 _WMO_WEATHER_CODES = {
-    0: "ясно", 1: "преимущественно ясно", 2: "переменная облачность", 3: "пасмурно",
-    45: "туман", 48: "изморозевый туман", 51: "слабая морось", 53: "морось",
-    55: "сильная морось", 56: "слабая ледяная морось", 57: "сильная ледяная морось",
-    61: "слабый дождь", 63: "дождь", 65: "сильный дождь", 66: "слабый ледяной дождь",
-    67: "сильный ледяной дождь", 71: "слабый снег", 73: "снег", 75: "сильный снег",
-    77: "снежные зёрна", 80: "слабые ливни", 81: "ливни", 82: "сильные ливни",
-    85: "слабый снегопад", 86: "сильный снегопад", 95: "гроза", 96: "гроза с градом",
-    99: "сильная гроза с градом",
+    0: "clear", 1: "mostly clear", 2: "partly cloudy", 3: "overcast",
+    45: "fog", 48: "freezing fog", 51: "light drizzle", 53: "drizzle",
+    55: "heavy drizzle", 56: "light freezing drizzle", 57: "heavy freezing drizzle",
+    61: "light rain", 63: "rain", 65: "heavy rain", 66: "light freezing rain",
+    67: "heavy freezing rain", 71: "light snow", 73: "snow", 75: "heavy snow",
+    77: "snow grains", 80: "light showers", 81: "showers", 82: "heavy showers",
+    85: "light snow showers", 86: "heavy snow showers", 95: "thunderstorm",
+    96: "thunderstorm with hail", 99: "severe thunderstorm with hail",
 }
 
 
@@ -82,7 +87,7 @@ def _search_weather(query: str) -> ToolResult:
     """Return live weather for an explicitly named place instead of geo-biased SERP links."""
     location_query = _weather_query_location(query)
     if not location_query:
-        return ToolResult(False, None, "Укажи город для погодного запроса — местоположение по VPN не используется.")
+        return ToolResult(False, None, "Specify a city for the weather request. VPN location is ignored.")
 
     session = requests.Session()
     try:
@@ -139,9 +144,9 @@ def _search_weather(query: str) -> ToolResult:
                                 break
 
         if not place:
-            return ToolResult(False, None, f"Не удалось найти город «{location_query}» для погодного запроса.")
+            return ToolResult(False, None, f"Could not find a city matching '{location_query}'.")
         if location_score(place) < 0.55:
-            return ToolResult(False, None, f"Не удалось однозначно сопоставить место «{location_query}».")
+            return ToolResult(False, None, f"Could not identify a unique location for '{location_query}'.")
         timezone = place.get("timezone") or "UTC"
         forecast_response = session.get(
             "https://api.open-meteo.com/v1/forecast",
@@ -161,20 +166,20 @@ def _search_weather(query: str) -> ToolResult:
         current = forecast.get("current") or {}
         daily = forecast.get("daily") or {}
         date = current.get("time", "").split("T", 1)[0]
-        condition = _WMO_WEATHER_CODES.get(current.get("weather_code"), "условия не определены")
+        condition = _WMO_WEATHER_CODES.get(current.get("weather_code"), "unknown conditions")
         label = ", ".join(dict.fromkeys(filter(None, [place.get("name"), place.get("admin1"), place.get("country")])))
         parts = [
-            f"Погода — {label}, {date} (местное время {timezone}):",
-            f"Сейчас: {condition}, {current.get('temperature_2m', '—')} °C",
-            f"ощущается как {current.get('apparent_temperature', '—')} °C",
-            f"ветер {current.get('wind_speed_10m', '—')} км/ч",
-            f"влажность {current.get('relative_humidity_2m', '—')}%",
-            f"осадки {current.get('precipitation', '—')} мм.",
+            f"Weather for {label}, {date} (local time zone: {timezone}):",
+            f"Current conditions: {condition}, {current.get('temperature_2m', '—')} °C",
+            f"feels like {current.get('apparent_temperature', '—')} °C",
+            f"wind {current.get('wind_speed_10m', '—')} km/h",
+            f"humidity {current.get('relative_humidity_2m', '—')}%",
+            f"precipitation {current.get('precipitation', '—')} mm.",
         ]
         if daily.get("temperature_2m_min"):
             parts.append(
-                f"За день: {daily['temperature_2m_min'][0]}…{daily['temperature_2m_max'][0]} °C, "
-                f"вероятность осадков до {daily.get('precipitation_probability_max', ['—'])[0]}%."
+                f"Daily range: {daily['temperature_2m_min'][0]}…{daily['temperature_2m_max'][0]} °C, "
+                f"chance of precipitation up to {daily.get('precipitation_probability_max', ['—'])[0]}%."
             )
         summary = " ".join(parts)
         link = (
@@ -183,12 +188,12 @@ def _search_weather(query: str) -> ToolResult:
         )
         return ToolResult(True, {
             "provider": "Open-Meteo",
-            "results": [{"title": f"Погода: {label}", "link": link, "snippet": summary}],
+            "results": [{"title": f"Weather: {label}", "link": link, "snippet": summary}],
             "weather": {"location": place, "current": current, "daily": daily, "timezone": timezone},
-            "formatted": summary + f"\nИсточник: {link}",
+            "formatted": summary + f"\nSource: {link}",
         })
     except (requests.RequestException, ValueError, KeyError) as error:
-        return ToolResult(False, None, f"Не удалось получить погоду для «{location_query}»: {error}")
+        return ToolResult(False, None, f"Could not fetch the weather for {location_query}: {error}")
 
 
 def _search_term_root(term: str) -> str:
@@ -235,71 +240,133 @@ def _filter_search_results(query: str, results: List[Dict[str, str]]) -> List[Di
     return accepted[:10]
 
 
-def search_web(query: str) -> ToolResult:
-    """Return fast, query-matched results; use a location-aware endpoint for weather."""
+def _search_with_chrome(query: str, *, visible: bool) -> ToolResult:
+    """Read Bing's rendered organic results in a separate Chrome session."""
+    from playwright.sync_api import Error, TimeoutError, sync_playwright
+
+    provider = "Bing via Chrome"
+    locale = "ru-RU" if re.search(r"[А-Яа-яЁё]", query) else "en-US"
+    url = "https://www.bing.com/search?" + urlencode({"q": query})
+    cards = "#b_results li.b_algo"
+    blocked = "#b_captcha, form[action*='captcha'], iframe[src*='captcha']"
+    empty = "#b_results .b_no"
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel="chrome", headless=not visible, timeout=7_000)
+            try:
+                page = browser.new_page(locale=locale)
+                deadline = time.monotonic() + _CHROME_SEARCH_TIMEOUT_MS / 1000
+                response = page.goto(url, wait_until="commit", timeout=_CHROME_SEARCH_TIMEOUT_MS)
+                if response and response.status >= 400:
+                    return ToolResult(False, None, f"{provider} returned HTTP {response.status}.")
+                remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+                page.wait_for_selector(f"{cards} h2 a[href], {blocked}, {empty}", state="attached", timeout=remaining_ms)
+                if page.locator(blocked).count() or "/challenge" in urlparse(page.url).path:
+                    return ToolResult(False, None, "Bing requires access verification in Chrome.")
+                if page.locator(empty).count() and not page.locator(f"{cards} h2 a[href]").count():
+                    return ToolResult(False, None, f"No search results found for query: {query[:200]}")
+                rows = page.locator(cards).evaluate_all("""cards => cards.slice(0, 20).flatMap(card => {
+                    const link = card.querySelector('h2 a[href]');
+                    const snippet = card.querySelector('.b_caption p, p[class*="b_lineclamp"], .b_snippet');
+                    return link ? [{
+                        title: link.innerText.trim() || link.textContent.trim(),
+                        link: link.href,
+                        snippet: snippet?.innerText.trim() || snippet?.textContent.trim() || "",
+                    }] : [];
+                })""")
+            finally:
+                browser.close()
+    except TimeoutError:
+        return ToolResult(False, None, f"{provider} timed out.")
+    except Error as error:
+        return ToolResult(False, None, f"Search in Chrome was unavailable ({type(error).__name__}).")
+
+    results = []
+    seen = set()
+    for row in rows:
+        link = _decode_bing_redirect(row["link"])
+        key = link.split("#", 1)[0].rstrip("/")
+        if not row["title"] or not key or key in seen or link.startswith("https://www.bing.com/ck/"):
+            continue
+        seen.add(key)
+        results.append({**row, "link": link})
+    if not results:
+        return ToolResult(False, None, "Chrome returned no usable web results.")
+    return _format_search_results(results, provider)
+
+
+def search_web(query: str, use_browser: bool = False) -> ToolResult:
+    """Try providers in priority order and return the first usable results."""
     try:
         query = str(query or "").strip()
         if not query:
             return ToolResult(False, None, "Search query is empty.")
 
         started = time.perf_counter()
-        if _WEATHER_INTENT.search(query):
+        if not use_browser and _WEATHER_INTENT.search(query):
             result = _search_weather(query)
             if result.success and isinstance(result.data, dict):
                 result.data["search_seconds"] = round(time.perf_counter() - started, 2)
             return result
 
-        # Если в настройках задан Google API key — ВСЕ запросы идут через него (Gemini grounding).
-        # Выдача Google уже отранжирована, поэтому не прогоняем её через _filter_search_results.
-        if get_google_api_key():
-            api_result = _search_with_gemini_grounding(query)
-            if api_result.success and isinstance(api_result.data, dict):  # Успех — отдаём сразу, резервы не трогаем.
-                payload = {**api_result.data}
-                payload["search_seconds"] = round(time.perf_counter() - started, 2)
-                return ToolResult(True, payload, None)
-
-        # Порядок провайдеров: DuckDuckGo (работает через curl-фолбэк) и Bing RSS — первые;
-        # Chrome-profile и JS-Bing в конце, они медленные/блокируются с этого IP.
-        providers = [
-            ("duckduckgo-html", lambda: _search_with_duckduckgo_html(query)),
-            ("bing-rss", lambda: _search_with_bing(query)),
-            ("google-chrome-profile", lambda: search_with_user_chrome(query, timeout_ms=15_000)),
-            ("Bing Web", lambda: _search_with_bing_web(query)),
-        ]
+        brave_enabled, brave_key = get_brave_search_settings()
+        providers = [("Bing via Chrome", lambda: _search_with_chrome(query, visible=use_browser), None)]
+        if brave_enabled:
+            providers.append(("Brave Search API", lambda: _search_with_brave(query, brave_key), hash(brave_key)))
+        providers.extend([
+            ("Mwmbl", lambda: _search_with_mwmbl(query), None),
+            ("Bing Web", lambda: _search_with_bing_web(query), None),
+            ("DuckDuckGo", lambda: _search_with_duckduckgo_html(query), None),
+            ("Bing RSS", lambda: _search_with_bing(query), None),
+        ])
 
         provider_errors = []
-        saw_explicit_no_results = False
+        empty_providers = []
+        for provider_name, run_provider, key_id in providers:
+            paused_key, retry_at = _SEARCH_BACKOFF.get(provider_name, (None, 0.0))
+            if paused_key == key_id and time.monotonic() < retry_at:
+                provider_errors.append(f"{provider_name}: temporarily unavailable; retry is paused.")
+                continue
 
-        for provider_name, provider_fn in providers:
             try:
-                result = provider_fn()
+                result = run_provider()
+            except requests.HTTPError as error:
+                status = error.response.status_code if error.response is not None else "unknown"
+                result = ToolResult(False, None, f"HTTP {status}.")
+            except requests.RequestException as error:
+                result = ToolResult(False, None, f"Request failed ({type(error).__name__}).")
             except ImportError:
-                provider_errors.append(f"{provider_name}: Playwright not installed")
-                continue
-            except Exception as e:
-                provider_errors.append(f"{provider_name}: {_augment_web_error_message(str(e))}")
-                continue
+                result = ToolResult(False, None, "Required search dependency is unavailable.")
+            except Exception:
+                _LOGGER.exception("Search provider %s failed", provider_name)
+                result = ToolResult(False, None, "Search provider encountered an unexpected error.")
 
+            data = result.data if isinstance(result.data, dict) else {}
             if result.success:
-                result_data = result.data if isinstance(result.data, dict) else {}
-                matched = _filter_search_results(query, result_data.get("results") or [])
-                if matched:
-                    accepted = _format_search_results(matched, result_data.get("provider", provider_name))
-                    accepted.data["search_seconds"] = round(time.perf_counter() - started, 2)
-                    return accepted
-                provider_errors.append(f"{provider_name}: results did not match the query; discarded")
+                if key_id is None:
+                    matched = _filter_search_results(query, data.get("results") or [])
+                    if not matched:
+                        provider_errors.append(f"{provider_name}: no relevant results.")
+                        continue
+                    result = _format_search_results(matched, data.get("provider", provider_name))
+                result.data["search_seconds"] = round(time.perf_counter() - started, 2)
+                return result
+
+            error_text = str(result.error or "Search failed.").strip()
+            if error_text.startswith("No search results found for query:"):
+                empty_providers.append(provider_name)
                 continue
+            provider_errors.append(f"{provider_name}: {error_text}")
+            delay = data.get("retry_after")
+            if delay:
+                _SEARCH_BACKOFF[provider_name] = (key_id, time.monotonic() + delay)
+                _LOGGER.info("Search provider %s paused for %s seconds", provider_name, delay)
 
-            error_text = str(result.error or "").strip()
-            if error_text:
-                provider_errors.append(f"{provider_name}: {error_text}")
-                if error_text.startswith("No search results found for query:"):
-                    saw_explicit_no_results = True
-
-        if saw_explicit_no_results:
-            return ToolResult(False, None, f"No search results found for query: {query.strip()[:200]}")
-
-        return ToolResult(False, None, "All search providers failed.\n" + "\n".join(f"- {item}" for item in provider_errors[:6]))
+        if empty_providers and not provider_errors:
+            return ToolResult(False, None, f"No search results found for query: {query[:200]}")
+        provider_errors.extend(f"{name}: no results." for name in empty_providers)
+        return ToolResult(False, None, "No search provider returned usable results.\n"
+                          + "\n".join(f"- {item}" for item in provider_errors))
     except Exception as e:
         return ToolResult(False, None, _augment_web_error_message(f"Search error: {str(e)}"))
 

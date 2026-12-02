@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#060607">
+<title>Jarvis</title>
+<link rel="stylesheet" href="/phone.css">
+<main>
+  <header>
+    <div class="heading"><h1>Jarvis</h1><button id="chat-menu" type="button" aria-expanded="false" aria-controls="chat-list" hidden>Чаты</button></div>
+    <p id="status" role="status">Проверяю подключение…</p>
+    <nav id="chat-list" aria-label="Чаты" hidden></nav>
+  </header>
+  <section id="desktop-chat" hidden aria-label="Чат на Mac">
+    <div class="heading context-row"><h2 id="chat-title"></h2><span id="context-caption"></span></div>
+    <progress id="context-meter" aria-label="Использование контекста" hidden></progress>
+    <p id="context-counts" class="detail" hidden></p>
+    <form id="answer-form" hidden><label for="answer-text" id="answer-question"></label><textarea id="answer-text" maxlength="3000" required></textarea><button type="submit">Ответить</button></form>
+    <div id="activity" class="activity" hidden></div>
+    <details id="plan" hidden><summary id="plan-title"></summary><ol id="plan-steps"></ol></details>
+    <div id="desktop-messages"></div>
+    <p id="desktop-live" class="turn jarvis" hidden></p>
+  </section>
+  <section id="conversation" aria-label="Переписка"></section>
+  <form id="composer" hidden>
+    <label for="message">Сообщение</label>
+    <textarea id="message" rows="2" maxlength="3000" required placeholder="Напишите Jarvis…"></textarea>
+    <div class="actions">
+      <button type="submit" id="send" disabled>Отправить</button>
+      <button type="button" id="stop" hidden>Остановить</button>
+    </div>
+  </form>
+</main>
+<script src="/phone-session.js"></script>
+<script type="module" src="/phone.js"></script>
+</html>

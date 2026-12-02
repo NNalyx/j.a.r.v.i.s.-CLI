@@ -1,53 +1,75 @@
-"""Настройки поиска через Google API (Gemini grounding).
-
-Ключ хранится в отдельном файле `jarvis_web_search_secret.json` рядом с проектом — по той же схеме,
-что и секрет Telegram-аккаунта (`telegram_account.py`): вне основного конфига, файл добавлен в .gitignore.
-
-Если ключ задан — все запросы search_web идут через Google Search (grounding Gemini API).
-Ключ пустой/файла нет — поиск работает по прежней цепочке провайдеров (Chrome/Bing/DDG/RSS).
-"""
+"""Local credentials for the optional web search providers."""
 
 from __future__ import annotations
 
 import json
 import os
+import tempfile
 from pathlib import Path
-from typing import Any, Dict
+from threading import Lock
+from typing import Any
 
 
-BASE_DIR = Path(__file__).resolve().parent.parent  # корень проекта j.a.r.v.i.s.-CLI.
+BASE_DIR = Path(__file__).resolve().parent.parent
 SECRET_FILE = BASE_DIR / "jarvis_web_search_secret.json"
+_WRITE_LOCK = Lock()
 
 
-def get_google_api_key() -> str:
-    """Сохранённый API-ключ Google (Gemini API), пустая строка если не настроено."""
+def _read_settings() -> dict[str, Any]:
     try:
-        with open(SECRET_FILE, "r", encoding="utf-8") as file:  # noqa: S201 — локальный файл настроек приложения.
-            payload = json.load(file)
-        return str(payload.get("api_key") or "").strip() if isinstance(payload, dict) else ""
-    except Exception:
-        return ""
+        payload = json.loads(SECRET_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
 
 
-def set_google_api_key(api_key: str | None) -> Dict[str, Any]:
-    """Сохранить ключ (пустая строка/None — удалить). Возвращает актуальный статус."""
-    api_key = str(api_key or "").strip() if api_key is not None else ""
-
+def _write_settings(payload: dict[str, Any]) -> None:
+    temporary_path = None
     try:
-        if not api_key:  # Явная очистка настройки.
+        if not payload:
             SECRET_FILE.unlink(missing_ok=True)
-            return {"configured": False}
+            return
+        # NamedTemporaryFile creates a private file. Replace atomically for concurrent readers.
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=SECRET_FILE.parent, delete=False
+        ) as file:
+            temporary_path = Path(file.name)
+            json.dump(payload, file, ensure_ascii=False, indent=2)
+        os.replace(temporary_path, SECRET_FILE)
+    except OSError as error:
+        raise ValueError("Не удалось сохранить настройки поиска.") from error
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
 
-        fd = os.open(SECRET_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as file:
-            json.dump({"api_key": api_key}, file, ensure_ascii=False, indent=2)
-        return {"configured": True}
-    except Exception as error:
-        raise ValueError(f"Не удалось сохранить ключ: {error}") from error
+
+def get_brave_search_settings() -> tuple[bool, str]:
+    payload = _read_settings()
+    api_key = str(payload.get("brave_api_key") or "").strip()
+    return bool(api_key and payload.get("brave_enabled") is True), api_key
+
+
+def set_brave_search_settings(*, enabled: bool | None, api_key: str | None, clear: bool = False) -> None:
+    with _WRITE_LOCK:
+        payload = _read_settings()
+        payload.pop("api_key", None)  # Retire the old Google credential on the next settings save.
+        if clear:
+            payload.pop("brave_api_key", None)
+            payload.pop("brave_enabled", None)
+        else:
+            if api_key:
+                api_key = api_key.strip()
+                if len(api_key) < 10 or not api_key.isascii() or not api_key.isprintable() or " " in api_key:
+                    raise ValueError("Вставьте ключ Brave целиком, без пробелов.")
+                payload["brave_api_key"] = api_key
+            if enabled is not None:
+                if enabled and not payload.get("brave_api_key"):
+                    raise ValueError("Вставьте API-ключ, чтобы включить Brave Search.")
+                payload["brave_enabled"] = enabled
+        _write_settings(payload)
 
 
 def mask_api_key(api_key: str) -> str:
-    """Ключ для отображения в UI без полного раскрытия (AIza…abc)."""
     if len(api_key) <= 10:
         return "•" * max(len(api_key), 4)
     return f"{api_key[:6]}…{api_key[-4:]}"

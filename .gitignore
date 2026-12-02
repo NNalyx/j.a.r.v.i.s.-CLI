@@ -86,3 +86,7 @@ desktop.ini
 *~
 
 jarvis_web_search_secret.json
+
+# Cloudflare remote development credentials and local state
+/cloudflare/remote/.dev.vars
+/cloudflare/remote/.wrangler/

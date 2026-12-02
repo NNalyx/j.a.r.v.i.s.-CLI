@@ -3,6 +3,8 @@ fastapi
 uvicorn[standard]
 requests
 pywebview
+websockets>=15
+qrcode>=8,<9
 playwright
 zeroconf>=0.132
 Pillow

@@ -15,24 +15,24 @@ from jarvis_core.types import ToolResult
 def transcribe_video(path: str, activator: Any = None) -> ToolResult:
     """Return the speech transcript from a local video/audio path using GigaAM."""
     if not path or not str(path).strip():
-        return ToolResult(False, None, "Укажи полный путь к видео- или аудиофайлу.")
+        return ToolResult(False, None, "Provide the full path to a video or audio file.")
 
     source = Path(path).expanduser().resolve()
     if not source.is_file():
-        return ToolResult(False, None, f"Файл не найден: {source}")
+        return ToolResult(False, None, f"File not found: {source}")
 
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
-        return ToolResult(False, None, "Для чтения аудио из видео нужен ffmpeg (на Mac: brew install ffmpeg).")
+        return ToolResult(False, None, "ffmpeg is required to read audio from video (on macOS: brew install ffmpeg).")
 
     try:
         import jarvis_voice
     except ImportError as exc:
-        return ToolResult(False, None, f"Не удалось загрузить модуль GigaAM Jarvis: {exc}")
+        return ToolResult(False, None, f"Failed to load the Jarvis GigaAM module: {exc}")
 
     available, reason = jarvis_voice._supports_gigaam()
     if not available:
-        return ToolResult(False, None, f"Встроенная GigaAM недоступна: {reason}")
+        return ToolResult(False, None, f"The built-in GigaAM model is unavailable: {reason}")
 
     # Reuse the desktop agent's activator so the already loaded weights and
     # inference lock are shared with voice input. No model download is started.
@@ -42,7 +42,7 @@ def transcribe_video(path: str, activator: Any = None) -> ToolResult:
         )
     if not activator._ensure_gigaam_model():
         detail = getattr(activator, "gigaam_last_error", "")
-        return ToolResult(False, None, f"Не удалось инициализировать встроенную GigaAM. {detail}".strip())
+        return ToolResult(False, None, f"Failed to initialize the built-in GigaAM model. {detail}".strip())
     activator.gigaam_last_error = ""
 
     sample_rate = int(jarvis_voice.SAMPLE_RATE)
@@ -57,7 +57,7 @@ def transcribe_video(path: str, activator: Any = None) -> ToolResult:
     try:
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except OSError as exc:
-        return ToolResult(False, None, f"Не удалось запустить ffmpeg: {exc}")
+        return ToolResult(False, None, f"Failed to start ffmpeg: {exc}")
 
     transcripts: list[str] = []
     try:
@@ -78,7 +78,7 @@ def transcribe_video(path: str, activator: Any = None) -> ToolResult:
     except Exception as exc:
         process.kill()
         process.wait()
-        return ToolResult(False, None, f"Ошибка транскрибации {source.name}: {exc}")
+        return ToolResult(False, None, f"Failed to transcribe {source.name}: {exc}")
     finally:
         if process.stdout:
             process.stdout.close()
@@ -86,8 +86,8 @@ def transcribe_video(path: str, activator: Any = None) -> ToolResult:
             process.stderr.close()
 
     if return_code:
-        reason = stderr.strip() or f"ffmpeg завершился с кодом {return_code}"
-        return ToolResult(False, None, f"Не удалось извлечь аудио из {source.name}: {reason}")
+        reason = stderr.strip() or f"ffmpeg exited with code {return_code}"
+        return ToolResult(False, None, f"Failed to extract audio from {source.name}: {reason}")
 
     transcript = "\n".join(transcripts).strip()
     inference_error = getattr(activator, "gigaam_last_error", "")
@@ -96,7 +96,7 @@ def transcribe_video(path: str, activator: Any = None) -> ToolResult:
             "source": str(source),
             "engine": "GigaAM Multilingual (Jarvis)",
             "transcript": transcript,
-        }, f"Ошибка распознавания GigaAM: {inference_error}")
+        }, f"GigaAM transcription failed: {inference_error}")
     return ToolResult(True, {
         "source": str(source),
         "engine": "GigaAM Multilingual (Jarvis)",

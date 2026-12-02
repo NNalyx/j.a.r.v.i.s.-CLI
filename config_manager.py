@@ -43,6 +43,42 @@ def find_edge0_infer_executable():
             return candidate
     return candidates[0]
 
+
+def _edge0_mmproj_path(preset: Dict[str, Any]) -> str:
+    """Read the vision configuration used by the Edge0 Metal launcher."""
+    try:
+        model_dir = Path(preset.get("model_path") or ".").expanduser().resolve()
+        engine_dir = preset.get("strata_dir") or os.environ.get("EDGE0_STRATA_DIR")
+        if not engine_dir:
+            engine_dir = next((
+                parent / "edge0-strata" for parent in Path(find_edge0_infer_executable()).resolve().parents
+                if (parent / "edge0-strata" / "edge0" / "CONTRACT").is_file()
+            ), None)
+        if not engine_dir:
+            return ""
+        engine_dir = Path(engine_dir).expanduser().resolve()
+        model_name = json.loads((model_dir / "model.json").read_text(encoding="utf-8"))["model_name"]
+        family, _, quantization = model_name.rpartition("-")
+        if family not in {"edge0-145b", "edge0-120b"} or quantization not in {"q3k", "fp4"}:
+            return ""
+        template = engine_dir / "edge0" / "models" / f"{family}-metal.json"
+        config = json.loads(template.read_text(encoding="utf-8"))
+        vision = config["vision"]
+
+        def expand(value: str) -> str:
+            return value.replace("${STRATA_DIR}", str(engine_dir)).replace("${MODEL_DIR}", str(model_dir))
+
+        cwd = engine_dir / expand(config.get("cwd") or ".")
+        projector = cwd / expand(vision["mmproj"])
+        encoder = cwd / expand(vision["exe"])
+        backbone = cwd / expand(vision["model"])
+        if projector.is_file() and backbone.is_file() and encoder.is_file() and os.access(encoder, os.X_OK):
+            return str(projector.resolve())
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+        pass
+    return ""
+
+
 # Общий конфиг рядом с исполняемым файлом проекта
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "jarvis_config.json"
@@ -522,6 +558,7 @@ def presets_to_runtime(config: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, 
 
         if backend == "edge0-strata":
             model_path = preset["model_path"]
+            mmproj_path = _edge0_mmproj_path(preset)
             port = int(preset.get("port", 8094))
             reserve_mib = int(preset.get("vram_reserve_mib", 4096))
             args = [
@@ -544,7 +581,7 @@ def presets_to_runtime(config: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, 
             presets[key] = {
                 "label": preset["name"],
                 "description": f"Edge0 Strata / Metal | Контекст: {preset.get('context_size', 32768)} | резерв памяти: {reserve_mib} MiB",
-                "supports_images": False,
+                "supports_images": bool(mmproj_path),
                 "cwd": str(BASE_DIR),
                 "args": args,
                 "command": command,
@@ -763,13 +800,14 @@ def preset_to_public(preset: Dict[str, Any], index: int, active_index: int) -> D
         return base
 
     if backend == "edge0-strata":
+        mmproj_path = _edge0_mmproj_path(preset)
         base.update({
             "llama_server_path": "",
-            "mmproj_path": "",
+            "mmproj_path": mmproj_path,
             "mtp_path": "",
             "context_size": int(preset.get("context_size", 32768)),
             "ngl": 0,
-            "supports_images": False,
+            "supports_images": bool(mmproj_path),
             "temperature": float(preset.get("temperature", 0.6)),
             "max_tokens": int(preset.get("max_tokens", 8192)),
             "top_p": float(preset.get("top_p", 0.95)),

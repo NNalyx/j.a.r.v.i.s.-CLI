@@ -44,7 +44,7 @@ def take_screenshot(region: Optional[Dict[str, int]] = None, max_width: int = 19
                     "orig_height": meta.get("orig_height", screenshot.height),
                     "offset_x": meta.get("offset_x", 0),
                     "offset_y": meta.get("offset_y", 0),
-                    "message": f"Скриншот сохранён: {path} ({screenshot.width}x{screenshot.height})",
+                    "message": f"Screenshot saved: {path} ({screenshot.width}x{screenshot.height})",
                 })
         else:
             try:
@@ -63,7 +63,7 @@ def take_screenshot(region: Optional[Dict[str, int]] = None, max_width: int = 19
                     "orig_height": meta.get("orig_height", screenshot.height),
                     "offset_x": 0,
                     "offset_y": 0,
-                    "message": f"Скриншот сохранён: {path} ({screenshot.width}x{screenshot.height})",
+                    "message": f"Screenshot saved: {path} ({screenshot.width}x{screenshot.height})",
                 })
 
         # Масштабирование если разрешение больше целевого
@@ -106,7 +106,7 @@ def take_screenshot(region: Optional[Dict[str, int]] = None, max_width: int = 19
             "orig_height": orig_height,
             "offset_x": offset_x,
             "offset_y": offset_y,
-            "message": f"Скриншот сохранён: {temp_path} ({screenshot.width}x{screenshot.height})"
+            "message": f"Screenshot saved: {temp_path} ({screenshot.width}x{screenshot.height})"
         })
     except ImportError:
         return ToolResult(False, None, "PIL not installed. Run: pip install Pillow")

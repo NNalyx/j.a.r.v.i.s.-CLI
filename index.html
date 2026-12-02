@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#060607">
   <title>Jarvis CLI</title>
   <script>window.API_TOKEN = "{{API_TOKEN}}";</script>
   <link rel="stylesheet" href="/static/app.css?v={{ASSET_VERSION}}">
@@ -261,18 +262,28 @@
         </div>
       </section>
 
-      <button id="settings-toggle-btn" class="sidebar-settings-btn" type="button" aria-label="Настройки">
+      <button id="settings-toggle-btn" class="sidebar-settings-btn" type="button" aria-haspopup="dialog" aria-controls="settings-drawer">
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M10 2h4l.5 3a7 7 0 0 1 1.6.9l2.8-1.1 2 3.4-2.4 1.9a7 7 0 0 1 0 1.8l2.4 1.9-2 3.4-2.8-1.1a7 7 0 0 1-1.6.9l-.5 3h-4l-.5-3a7 7 0 0 1-1.6-.9l-2.8 1.1-2-3.4 2.4-1.9a7 7 0 0 1 0-1.8L3.1 8.2l2-3.4 2.8 1.1A7 7 0 0 1 9.5 5Z" transform="translate(0 1)"/>
           <circle cx="12" cy="12" r="3"/>
-          <path d="m19.4 15 .1.1a1.7 1.7 0 0 1-2.4 2.4l-.1-.1a1.7 1.7 0 0 0-2.9 1.2v.2a1.7 1.7 0 0 1-3.4 0v-.2a1.7 1.7 0 0 0-2.9-1.2l-.1.1a1.7 1.7 0 0 1-2.4-2.4l.1-.1a1.7 1.7 0 0 0-1.2-2.9H4a1.7 1.7 0 0 1 0-3.4h.2A1.7 1.7 0 0 0 5.4 6l-.1-.1a1.7 1.7 0 0 1 2.4-2.4l.1.1a1.7 1.7 0 0 0 2.9-1.2V2a1.7 1.7 0 0 1 3.4 0v.2A1.7 1.7 0 0 0 17 3.4l.1-.1a1.7 1.7 0 0 1 2.4 2.4l-.1.1a1.7 1.7 0 0 0 1.2 2.9h.2a1.7 1.7 0 0 1 0 3.4h-.2a1.7 1.7 0 0 0-1.2 2.9Z"/>
         </svg>
         <span>Настройки</span>
       </button>
     </aside>
 
+    <div id="chat-actions-menu" class="chat-menu jarvis-surface hidden" aria-label="Действия с чатом">
+      <button type="button" class="chat-menu-item surface-action" data-chat-action="summarize">Сжать контекст</button>
+      <button type="button" class="chat-menu-item surface-action" data-chat-action="rename">Переименовать</button>
+      <button type="button" class="chat-menu-item surface-action danger" data-chat-action="delete">Удалить</button>
+    </div>
     <div id="sidebar-overlay" class="sidebar-overlay hidden" aria-hidden="true"></div>
 
     <main class="workspace">
+      <div id="chat-work-light" class="chat-work-light" aria-hidden="true">
+        <span class="chat-work-light-wave"></span>
+        <span class="chat-work-light-wave is-success"></span>
+        <span class="chat-work-light-wave is-error"></span>
+      </div>
 
       <div id="system-check-banner" class="system-check-banner hidden" aria-live="polite">
         <div class="system-check-content">
@@ -306,8 +317,7 @@
         <div id="chat-log" class="chat-log"></div>
         <form id="chat-form" class="composer">
           <section id="active-plan-panel" class="active-plan-panel hidden is-collapsed" aria-label="Активный план">
-            <div class="active-plan-glow" aria-hidden="true"></div>
-            <button id="active-plan-toggle" class="active-plan-toggle" type="button" aria-expanded="false">
+            <button id="active-plan-toggle" class="active-plan-toggle" type="button" aria-expanded="false" aria-controls="active-plan-list">
               <span class="active-plan-toggle-copy">
                 <span class="active-plan-toggle-kicker">
                   <svg class="active-plan-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -422,147 +432,242 @@
     </footer>
   </aside>
 
-  <div id="settings-backdrop" class="settings-backdrop hidden"></div>
-  <aside id="settings-drawer" class="settings-drawer hidden" aria-hidden="true">
-    <div class="settings-drawer-header">
-      <h2 class="panel-title">Настройки</h2>
-      <button id="settings-close-btn" class="icon-action" type="button" aria-label="Закрыть настройки">×</button>
+  <div id="settings-backdrop" class="settings-backdrop hidden" aria-hidden="true"></div>
+  <aside id="settings-drawer" class="settings-drawer hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <header class="settings-header">
+      <h2 id="settings-title">Настройки</h2>
+      <button id="settings-close-btn" class="icon-action" type="button" aria-label="Закрыть настройки">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+      </button>
+    </header>
+
+    <div class="settings-layout">
+      <div id="settings-tabs" class="settings-tabs" role="tablist" aria-label="Разделы настроек">
+        <button class="settings-tab" id="settings-tab-model" type="button" role="tab" aria-controls="settings-model" aria-selected="true" tabindex="0">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="3"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/><rect x="9" y="9" width="6" height="6" rx="1"/></svg>
+          Модель
+        </button>
+        <button class="settings-tab" id="settings-tab-voice" type="button" role="tab" aria-controls="settings-voice" aria-selected="false" tabindex="-1">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1m-7 8v3m-3 0h6"/></svg>
+          Голос
+        </button>
+        <button class="settings-tab" id="settings-tab-devices" type="button" role="tab" aria-controls="settings-devices" aria-selected="false" tabindex="-1">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M12 16v4m-4 0h8"/></svg>
+          Устройства
+        </button>
+        <button class="settings-tab" id="settings-tab-integrations" type="button" role="tab" aria-controls="settings-integrations" aria-selected="false" tabindex="-1">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3v5m6-5v5m-9 0h12m-1 0v4a5 5 0 0 1-10 0V8m5 9v4"/></svg>
+          Интеграции
+        </button>
+        <button class="settings-tab" id="settings-tab-updates" type="button" role="tab" aria-controls="settings-updates" aria-selected="false" tabindex="-1">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 8a8 8 0 1 0 0 8m0-12v4h-4"/></svg>
+          Обновления
+        </button>
+      </div>
+      <div class="settings-content">
+        <div class="settings-tabpanel" id="settings-model" role="tabpanel" aria-labelledby="settings-tab-model" tabindex="0">
+          <section class="settings-panel">
+            <h3>Сжатие контекста</h3>
+            <p class="hint">Когда контекст заполняется, Jarvis сокращает старые шаги, готовит краткую выжимку активной моделью и продолжает задачу. Переписка остаётся в чате.</p>
+            <p class="hint">Ручное сжатие доступно в меню чата и по сочетанию ⌘/Ctrl + Shift + K.</p>
+          </section>
+          <section class="settings-panel">
+            <h3>Системный промт</h3>
+            <p class="hint" id="system-prompt-hint">Выберите, какой системный промт использует Jarvis.</p>
+            <div id="system-prompt-list" class="system-prompt-list"></div>
+            <button id="system-prompt-add-btn" type="button" class="primary system-prompt-add-btn">Добавить промт</button>
+          </section>
+          <section class="settings-panel">
+            <h3>Инструменты модели</h3>
+            <p class="hint" id="tools-hint">Здесь можно включить или отключить инструменты для активного пресета.</p>
+            <div id="tools-list" class="tools-list"></div>
+          </section>
+        </div>
+        <div class="settings-tabpanel" id="settings-voice" role="tabpanel" aria-labelledby="settings-tab-voice" tabindex="0" hidden>
+          <section class="settings-panel">
+            <h3>Голос</h3>
+            <label class="toggle-row" for="tts-toggle">
+              <span>
+                <strong class="toggle-title">Озвучка</strong>
+                <span class="toggle-hint" id="tts-toggle-hint">Голосовой вывод Jarvis через OmniVoice</span>
+              </span>
+              <span class="toggle-switch">
+                <input id="tts-toggle" type="checkbox">
+                <span class="toggle-slider"></span>
+              </span>
+            </label>
+            <label class="toggle-row" for="voice-toggle">
+              <span>
+                <strong class="toggle-title">Голосовая активация</strong>
+                <span class="toggle-hint" id="voice-toggle-hint">Wake word: "пятница"</span>
+              </span>
+              <span class="toggle-switch">
+                <input id="voice-toggle" type="checkbox">
+                <span class="toggle-slider"></span>
+              </span>
+            </label>
+            <label class="label" for="voice-asr-select">Движок распознавания речи</label>
+            <select id="voice-asr-select"></select>
+            <p class="hint" id="voice-asr-description">Выберите движок потоковой расшифровки после wake word.</p>
+            <div id="vosk-download-banner" class="vosk-download-banner hidden">
+              <p class="hint">Модель GigaAM не найдена. Голосовой ввод недоступен.</p>
+              <button id="vosk-download-btn" type="button" class="primary">Скачать GigaAM</button>
+              <span id="vosk-download-status" class="vosk-download-status"></span>
+            </div>
+          </section>
+        </div>
+        <div class="settings-tabpanel" id="settings-devices" role="tabpanel" aria-labelledby="settings-tab-devices" tabindex="0" hidden>
+          <section class="settings-panel remote-device-panel">
+            <h3>Другие устройства Jarvis</h3>
+            <p class="hint">Подключите устройство в той же сети. Модель и файловые инструменты работают на этом компьютере. Команды и управление рабочим столом выполняются на выбранном устройстве.</p>
+            <div class="remote-device-host">
+              <strong>Подключить к этому устройству</strong>
+              <p class="hint">Покажите код только тому устройству, которому разрешаете полный доступ к Jarvis.</p>
+              <button id="remote-pair-start-btn" class="ghost" type="button">Показать код подключения</button>
+              <div id="remote-pair-code-wrap" class="remote-pair-code-wrap hidden">
+                <span id="remote-pair-address" class="remote-pair-address"></span>
+                <strong id="remote-pair-code" class="remote-pair-code"></strong>
+                <span id="remote-pair-countdown" class="hint"></span>
+              </div>
+            </div>
+            <div class="remote-discovery-block">
+              <div class="remote-discovery-heading">
+                <strong>Найденные устройства</strong>
+                <button id="remote-discovery-refresh-btn" class="ghost" type="button">Обновить</button>
+              </div>
+              <span id="remote-discovery-status" class="hint" aria-live="polite">Ищу Jarvis в локальной сети…</span>
+              <div id="remote-discovery-list" class="remote-discovery-list"></div>
+            </div>
+            <form id="remote-pair-connect-form" class="remote-pair-connect-form">
+              <strong>Подключиться к другому устройству</strong>
+              <details class="remote-manual-address">
+                <summary>Указать адрес вручную</summary>
+                <label class="label" for="remote-pair-host">Адрес устройства-хозяина</label>
+                <input id="remote-pair-host" class="text-input" type="text" placeholder="192.168.1.25:8765" autocomplete="url">
+              </details>
+              <label class="label" for="remote-pair-code-input">Код из шести цифр</label>
+              <input id="remote-pair-code-input" class="text-input" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="000000" required>
+              <button id="remote-pair-connect-btn" class="primary" type="submit">Подключить Jarvis</button>
+            </form>
+            <div class="remote-device-status-row">
+              <span id="remote-device-status" class="hint" aria-live="polite">Устройство не подключено</span>
+              <button id="remote-pair-disconnect-btn" class="ghost hidden" type="button">Отключить</button>
+            </div>
+          </section>
+        </div>
+        <div class="settings-tabpanel" id="settings-integrations" role="tabpanel" aria-labelledby="settings-tab-integrations" tabindex="0" hidden>
+          <form class="settings-panel" id="phone-relay-form">
+            <h3>Доступ с телефона</h3>
+            <p class="hint" id="phone-relay-status" role="status">Проверяю подключение…</p>
+            <details class="remote-manual-address">
+              <summary>Настроить Cloudflare Worker</summary>
+              <ol class="hint">
+                <li>Создайте ключ кнопкой ниже.</li>
+                <li><a href="https://deploy.workers.cloudflare.com/?url=https%3A%2F%2Fgithub.com%2FNNalyx%2Fj.a.r.v.i.s.-CLI%2Ftree%2Fmain%2Fcloudflare%2Fremote" target="_blank" rel="noopener noreferrer">Разверните Worker в своём аккаунте Cloudflare</a>. После входа мастер может открыть список репозиториев. Нажмите «Clone a public repository via Git URL» и повторите выбор шаблона. Вставьте ключ в <code>JARVIS_HOST_KEY</code>.</li>
+                <li>Вставьте адрес Worker и сохраните настройки.</li>
+              </ol>
+              <button type="button" id="phone-relay-generate" class="ghost">Создать ключ</button>
+              <span class="hint" id="phone-relay-copy-status" role="status"></span>
+            </details>
+            <label for="phone-relay-url" class="label">Адрес Worker</label>
+            <input id="phone-relay-url" class="text-input" type="url" placeholder="https://jarvis-remote.example.workers.dev" maxlength="250" required>
+            <label for="phone-relay-key" class="label">Ключ Worker</label>
+            <input id="phone-relay-key" class="text-input" type="password" autocomplete="off" spellcheck="false" maxlength="64">
+            <label class="toggle-row" for="phone-relay-enabled">
+              <span><strong class="toggle-title">Подключаться при запуске Jarvis</strong></span>
+              <span class="toggle-switch">
+                <input id="phone-relay-enabled" type="checkbox">
+                <span class="toggle-slider"></span>
+              </span>
+            </label>
+            <label class="toggle-row" for="phone-relay-share">
+              <span>
+                <strong class="toggle-title">Синхронизировать чаты с телефоном</strong>
+                <span class="toggle-hint">Показывает историю, контекст и ход работы на сопряжённом телефоне.</span>
+              </span>
+              <span class="toggle-switch">
+                <input id="phone-relay-share" type="checkbox">
+                <span class="toggle-slider"></span>
+              </span>
+            </label>
+            <label class="toggle-row" for="phone-relay-agent">
+              <span>
+                <strong class="toggle-title">Разрешить запуск агента с телефона</strong>
+                <span class="toggle-hint">Агент получает доступ к инструментам активного пресета на Mac.</span>
+              </span>
+              <span class="toggle-switch">
+                <input id="phone-relay-agent" type="checkbox">
+                <span class="toggle-slider"></span>
+              </span>
+            </label>
+            <div class="settings-actions">
+              <button type="submit" class="primary">Сохранить</button>
+              <button type="button" id="phone-relay-invite" class="ghost" disabled>Показать QR</button>
+              <button type="button" id="phone-relay-revoke" class="ghost" disabled>Отключить телефон</button>
+            </div>
+            <div class="phone-relay-invite" id="phone-relay-code" hidden>
+              <img id="phone-relay-qr" alt="QR для подключения телефона" width="192" height="192">
+              <p class="hint">Откройте QR камерой телефона. Код действует 3 минуты и используется один раз.</p>
+              <button type="button" id="phone-relay-copy-link" class="ghost">Скопировать ссылку</button>
+            </div>
+          </form>
+          <form class="settings-panel" id="brave-search-form">
+            <h3>Brave Search API</h3>
+            <label class="toggle-row" for="brave-search-enabled">
+              <span>
+                <strong class="toggle-title">Использовать Brave</strong>
+                <span class="toggle-hint">Следующий провайдер, если поиск через Chrome не дал подходящих результатов.</span>
+              </span>
+              <span class="toggle-switch">
+                <input id="brave-search-enabled" type="checkbox" disabled>
+                <span class="toggle-slider"></span>
+              </span>
+            </label>
+            <label class="label" for="brave-api-key-input">API-ключ</label>
+            <input id="brave-api-key-input" class="text-input" type="password" autocomplete="off" spellcheck="false" placeholder="Вставьте ключ Brave Search" disabled>
+            <p class="hint" id="brave-search-status" role="status">Загрузка…</p>
+            <div class="settings-actions">
+              <button id="brave-search-save-btn" type="submit" class="primary" disabled>Сохранить</button>
+              <button id="brave-search-clear-btn" type="button" class="ghost hidden">Убрать ключ</button>
+            </div>
+          </form>
+          <section class="settings-panel">
+            <h3>Telegram-аккаунт</h3>
+            <p class="hint" id="telegram-account-hint">Управление личным Telegram-аккаунтом через Telethon.</p>
+            <div id="telegram-account-status" class="telegram-account-status">Загрузка статуса...</div>
+            <div class="settings-actions">
+              <button id="telegram-account-setup-btn" type="button" class="primary">Подключить Telegram</button>
+              <button id="telegram-account-disconnect-btn" type="button" class="ghost hidden">Отключить</button>
+            </div>
+          </section>
+        </div>
+        <div class="settings-tabpanel" id="settings-updates" role="tabpanel" aria-labelledby="settings-tab-updates" tabindex="0" hidden>
+          <section class="settings-panel">
+            <h3>llama.cpp · Apple Silicon</h3>
+            <p class="hint">Проверка свежих официальных prerelease-сборок llama.cpp для Mac с чипом Apple. Обновление ставится в отдельную папку, а активные пресеты JARVIS переключаются на неё.</p>
+            <div id="llama-update-status" class="hint" aria-live="polite">Версия ещё не проверена.</div>
+            <div class="settings-actions">
+              <button id="llama-update-check-btn" type="button" class="ghost">Проверить сборку</button>
+              <button id="llama-update-apply-btn" type="button" class="primary hidden">Установить</button>
+            </div>
+          </section>
+        </div>
+      </div>
     </div>
-
-    <section class="panel accent settings-panel">
-      <div class="panel-title">Сжатие контекста</div>
-      <p class="hint">Автоматический режим при заполнении контекста. Smart работает без модели; классический использует активную модель.</p>
-      <label class="label" for="compaction-mode-select">Автоматическое сжатие</label>
-      <select id="compaction-mode-select">
-        <option value="smart">Smart · без модели</option>
-        <option value="llm">Классическое · активная модель</option>
-      </select>
-      <p class="hint">Ручной запуск: ⌘/Ctrl + Shift + K. В меню чата можно выбрать режим отдельно.</p>
-      <span id="compaction-settings-status" class="hint" aria-live="polite"></span>
-    </section>
-
-    <section class="panel accent settings-panel">
-      <div class="panel-title">Голос</div>
-      <label class="toggle-row" for="tts-toggle">
-        <span>
-          <strong class="toggle-title">Озвучка</strong>
-          <span class="toggle-hint" id="tts-toggle-hint">Голосовой вывод Jarvis через OmniVoice</span>
-        </span>
-        <span class="toggle-switch">
-          <input id="tts-toggle" type="checkbox">
-          <span class="toggle-slider"></span>
-        </span>
-      </label>
-      <label class="toggle-row" for="voice-toggle">
-        <span>
-          <strong class="toggle-title">Голосовая активация</strong>
-          <span class="toggle-hint" id="voice-toggle-hint">Wake word: "пятница"</span>
-        </span>
-        <span class="toggle-switch">
-          <input id="voice-toggle" type="checkbox">
-          <span class="toggle-slider"></span>
-        </span>
-      </label>
-      <label class="label" for="voice-asr-select">Backend расшифровки</label>
-      <select id="voice-asr-select"></select>
-      <p class="hint" id="voice-asr-description">Выберите движок потоковой расшифровки после wake word.</p>
-      <div id="vosk-download-banner" class="vosk-download-banner hidden">
-        <p class="hint">Модель GigaAM не найдена. Голосовой ввод недоступен.</p>
-        <button id="vosk-download-btn" type="button" class="primary">Скачать GigaAM</button>
-        <span id="vosk-download-status" class="vosk-download-status"></span>
-      </div>
-    </section>
-
-    <section class="panel accent settings-panel remote-device-panel">
-      <div class="panel-title">Другие устройства Jarvis</div>
-      <p class="hint">Подключите устройство в той же сети. Модель и файловые инструменты останутся на этом компьютере; команды и управление рабочим столом выполняются на выбранном устройстве.</p>
-      <div class="remote-device-host">
-        <strong>Подключить к этому устройству</strong>
-        <p class="hint">Покажите код только тому устройству, которому разрешаете полный доступ к Jarvis.</p>
-        <button id="remote-pair-start-btn" class="ghost" type="button">Показать код подключения</button>
-        <div id="remote-pair-code-wrap" class="remote-pair-code-wrap hidden">
-          <span id="remote-pair-address" class="remote-pair-address"></span>
-          <strong id="remote-pair-code" class="remote-pair-code"></strong>
-          <span id="remote-pair-countdown" class="hint"></span>
-        </div>
-      </div>
-      <div class="remote-discovery-block">
-        <div class="remote-discovery-heading">
-          <strong>Найденные устройства</strong>
-          <button id="remote-discovery-refresh-btn" class="ghost" type="button">Обновить</button>
-        </div>
-        <span id="remote-discovery-status" class="hint" aria-live="polite">Ищу Jarvis в локальной сети…</span>
-        <div id="remote-discovery-list" class="remote-discovery-list"></div>
-      </div>
-      <form id="remote-pair-connect-form" class="remote-pair-connect-form">
-        <strong>Подключиться к другому устройству</strong>
-        <details class="remote-manual-address">
-          <summary>Указать адрес вручную</summary>
-          <label class="label" for="remote-pair-host">Адрес устройства-хозяина</label>
-          <input id="remote-pair-host" class="text-input" type="text" placeholder="192.168.1.25:8765" autocomplete="url">
-        </details>
-        <label class="label" for="remote-pair-code-input">Код из шести цифр</label>
-        <input id="remote-pair-code-input" class="text-input" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="000000" required>
-        <button id="remote-pair-connect-btn" class="primary" type="submit">Подключить Jarvis</button>
-      </form>
-      <div class="remote-device-status-row">
-        <span id="remote-device-status" class="hint" aria-live="polite">Устройство не подключено</span>
-        <button id="remote-pair-disconnect-btn" class="ghost hidden" type="button">Отключить</button>
-      </div>
-    </section>
-
-    <section class="panel accent settings-panel">
-      <div class="panel-title">llama.cpp · Apple Silicon</div>
-      <p class="hint">Проверка свежих официальных prerelease-сборок llama.cpp для Mac с чипом Apple. Обновление ставится в отдельную папку, а активные пресеты JARVIS переключаются на неё.</p>
-      <div id="llama-update-status" class="hint" aria-live="polite">Версия ещё не проверена.</div>
-      <div class="telegram-account-actions">
-        <button id="llama-update-check-btn" type="button" class="ghost">Проверить сборку</button>
-        <button id="llama-update-apply-btn" type="button" class="primary hidden">Установить</button>
-      </div>
-    </section>
-
-    <section class="panel accent settings-panel" id="web-search-settings-panel">
-      <div class="panel-title">Поиск в интернете</div>
-      <p class="hint" id="web-search-status">Загрузка…</p>
-      <label class="label" for="google-api-key-input">Google API key (Gemini)</label>
-      <input id="google-api-key-input" class="text-input" type="password" autocomplete="off" spellcheck="false" placeholder="Вставьте ключ из AI Studio…">
-      <div class="telegram-account-actions">
-        <button id="web-search-save-btn" type="button" class="primary">Сохранить</button>
-        <button id="web-search-clear-btn" type="button" class="ghost hidden">Убрать ключ</button>
-      </div>
-      <details class="remote-manual-address web-search-help">
-        <summary>Как получить ключ (бесплатно, ~2 минуты)</summary>
-        <ol class="hint" style="margin: 8px 0 4px; padding-left: 18px;">
-          <li>Откройте <strong>aistudio.google.com/apikey</strong> и войдите своим Google-аккаунтом.</li>
-          <li>Нажмите «Create API key» → «Next», скопируйте ключ (начинается с AIza…).</li>
-          <li>Вставьте его в поле выше и нажмите «Сохранить». После этого все веб-поиски Jarvis идут через Google Search; при ошибке или переполнении квоты включается прежняя цепочка провайдеров.</li>
-        </ol>
-      </details>
-
-    </section>
-    <section class="panel accent settings-panel">
-      <div class="panel-title">Telegram-аккаунт</div>
-      <p class="hint" id="telegram-account-hint">Управление личным Telegram-аккаунтом через Telethon.</p>
-      <div id="telegram-account-status" class="telegram-account-status">Загрузка статуса...</div>
-      <div class="telegram-account-actions">
-        <button id="telegram-account-setup-btn" type="button" class="primary">Подключить Telegram</button>
-        <button id="telegram-account-disconnect-btn" type="button" class="ghost hidden">Отключить</button>
-      </div>
-    </section>
-
-    <section class="panel accent settings-panel">
-      <div class="panel-title">Системный промт</div>
-      <p class="hint" id="system-prompt-hint">Выберите, какой системный промт использует Jarvis.</p>
-      <div id="system-prompt-list" class="system-prompt-list"></div>
-      <button id="system-prompt-add-btn" type="button" class="primary system-prompt-add-btn">Добавить промт</button>
-    </section>
-
-    <section class="panel accent settings-panel">
-      <div class="panel-title">Инструменты модели</div>
-      <p class="hint" id="tools-hint">Здесь можно включить или отключить инструменты для активного пресета.</p>
-      <div id="tools-list" class="tools-list"></div>
-    </section>
   </aside>
+
+  <dialog id="action-dialog" class="action-dialog jarvis-surface" aria-labelledby="action-dialog-title">
+    <form method="dialog">
+      <h2 id="action-dialog-title"></h2>
+      <p id="action-dialog-description" class="hint" hidden></p>
+      <input id="action-dialog-input" class="text-input" type="text" aria-label="Название чата" hidden>
+      <div id="action-dialog-choices" class="action-dialog-choices"></div>
+      <div class="action-dialog-actions">
+        <button type="submit" class="surface-action" value="" formnovalidate>Отмена</button>
+        <button id="action-dialog-submit" type="submit" class="primary" value="confirm">Подтвердить</button>
+      </div>
+    </form>
+  </dialog>
 
   <div id="voice-overlay" class="voice-overlay hidden" aria-hidden="true">
     <div class="voice-card">
@@ -577,7 +682,7 @@
   <!-- Модальное окно ask_user -->
   <div id="user-prompt-modal" class="user-prompt-modal hidden" aria-hidden="true">
     <div class="user-prompt-backdrop"></div>
-    <div class="user-prompt-card glow">
+    <div class="user-prompt-card jarvis-surface">
       <div class="user-prompt-kicker">Требуется ваш ответ</div>
       <div id="user-prompt-question" class="user-prompt-question">Вопрос агента...</div>
       <textarea id="user-prompt-input" class="user-prompt-input" rows="3" placeholder="Введите ответ..."></textarea>
@@ -591,7 +696,7 @@
   <!-- Модальное окно настройки Telegram-аккаунта -->
   <div id="telegram-setup-modal" class="telegram-setup-modal hidden" aria-hidden="true">
     <div class="telegram-setup-backdrop"></div>
-    <div class="telegram-setup-card glow">
+    <div class="telegram-setup-card jarvis-surface">
       <div class="panel-title-row">
         <div class="panel-title">Подключение Telegram</div>
         <button id="telegram-setup-close-btn" type="button" class="icon-action" aria-label="Закрыть">×</button>
@@ -646,7 +751,7 @@
   <!-- Модальное окно системного промта -->
   <div id="system-prompt-modal" class="system-prompt-modal hidden" aria-hidden="true">
     <div class="system-prompt-backdrop"></div>
-    <div class="system-prompt-card glow">
+    <div class="system-prompt-card jarvis-surface">
       <div class="panel-title-row">
         <div class="panel-title" id="system-prompt-modal-title">Новый промт</div>
         <button id="system-prompt-modal-close-btn" type="button" class="icon-action" aria-label="Закрыть">×</button>
@@ -668,7 +773,7 @@
   <!-- Модальное окно обновления приложения -->
   <div id="update-modal" class="update-modal hidden" aria-hidden="true">
     <div class="update-modal-backdrop"></div>
-    <div class="update-modal-card glow">
+    <div class="update-modal-card jarvis-surface">
       <div class="update-modal-kicker">Доступно обновление</div>
       <div class="update-modal-title">Новая версия Jarvis CLI</div>
       <p class="hint update-modal-hint">

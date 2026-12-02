@@ -688,7 +688,7 @@ def edit_code(path: str, line: Optional[int] = None, new_code: str = "", mode: s
         with track_file_write(path), open(path, "w", encoding=used_encoding) as f:
             f.writelines(lines)
 
-        relocation_note = " (авто-найдено по expected_old_code)" if relocated else ""
+        relocation_note = " (relocated using expected_old_code)" if relocated else ""
         return ToolResult(True, {
             "path": path,
             "mode": mode,
@@ -697,7 +697,7 @@ def edit_code(path: str, line: Optional[int] = None, new_code: str = "", mode: s
             "total_lines": total_lines,
             "new_total_lines": len(lines),
             "preview": preview,
-            "message": f"Код изменён: {path} (строка {line}, режим: {mode}){relocation_note}"
+            "message": f"Code updated: {path} (line {line}, mode: {mode}){relocation_note}"
         })
     except Exception as e:
         return ToolResult(False, None, f"Edit error: {str(e)}")
@@ -761,31 +761,31 @@ def list_file(path: str, show_imports: bool = True) -> ToolResult:
         sections = []
 
         if classes:
-            sections.append("📦 Классы:")
+            sections.append("📦 Classes:")
             for c in classes:
-                sections.append(f"  {c['name']} (строка {c['line']})")
+                sections.append(f"  {c['name']} (line {c['line']})")
 
         if functions:
             sections.append("🔧 Функции и методы:")
             for f in functions:
                 indent = "  " * (f["indent"] + 1)
-                sections.append(f"{indent}def {f['name']} (строка {f['line']})")
+                sections.append(f"{indent}def {f['name']} (line {f['line']})")
 
         if imports:
-            sections.append("📥 Импорты:")
+            sections.append("Imports:")
             for imp in imports:
                 sections.append(f"  L{imp['line_num']}: {imp['text']}")
 
-        summary = (f"Строк в файле: {len(lines)}\n"
-                   f"Классов: {len(classes)}\n"
-                   f"Функций: {len(functions)}\n"
-                   f"Импортов: {len(imports)}")
+        summary = (f"Lines in file: {len(lines)}\n"
+                   f"Classes: {len(classes)}\n"
+                   f"Functions: {len(functions)}\n"
+                   f"Imports: {len(imports)}")
 
         return ToolResult(True, {
             "path": path,
             "total_lines": len(lines),
             "summary": summary,
-            "content": "\n".join(sections) if sections else "Пустой файл или нет символов"
+            "content": "\n".join(sections) if sections else "Empty file or no symbols found"
         })
     except Exception as e:
         return ToolResult(False, None, f"File analysis error: {str(e)}")

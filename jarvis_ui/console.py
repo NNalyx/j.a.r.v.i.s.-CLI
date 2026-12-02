@@ -780,12 +780,20 @@ class UI:
         print(f"\n{Colors.BRIGHT_MAGENTA}⟳ Агент: [{bar}] {iteration}/{max_iterations}{Colors.RESET}")
 
     @staticmethod
-    def print_prompt_progress(percent: int):
-        """Прогресс обработки prompt контекста моделью (одна перезаписываемая строка)."""
-        bar_len = 20
-        filled = int((max(0, min(100, percent)) / 100) * bar_len)
-        bar = "█" * filled + "░" * (bar_len - filled)
-        sys.stdout.write(f"\r{Colors.BRIGHT_CYAN}⟳ Обработка контекста: [{bar}] {percent}%{Colors.RESET}")
+    def print_prompt_progress(
+        percent: Optional[int], processed: Optional[int] = None,
+        total: Optional[int] = None, cached: Optional[int] = None,
+    ):
+        """Прогресс обработки prompt контекста моделью."""
+        progress = ""
+        if percent is not None:
+            filled = max(0, min(100, percent)) // 5
+            bar = "█" * filled + "░" * (20 - filled)
+            progress = f" [{bar}] {percent}%"
+        if processed is not None:
+            count = f"{processed}/{total}" if total else str(processed)
+            progress += f" · {count} ток."
+        sys.stdout.write(f"\r{Colors.BRIGHT_CYAN}⟳ Обработка контекста:{progress}{Colors.RESET}")
         sys.stdout.flush()
 
     @staticmethod
